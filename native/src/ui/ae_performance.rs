@@ -302,7 +302,7 @@ pub(super) fn footer(app: &App, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>, r
     } else {
         success.unwrap_or("板载设置")
     };
-    let label_w = r.w - 222;
+    let label_w = r.w - 248;
     let ink = if editor.error.is_some() {
         p.energy(10).0
     } else {
@@ -316,9 +316,9 @@ pub(super) fn footer(app: &App, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>, r
         false,
     );
     for (cmd, label, width, right) in [
-        (Command::Reload, "重新读取", 62, 197),
-        (Command::Reset, "撤销", 43, 128),
-        (Command::Apply, "应用到键盘", 70, 78),
+        (Command::Reload, "重新读取", 66, 223),
+        (Command::Reset, "撤销", 43, 150),
+        (Command::Apply, "应用到键盘", 92, 100),
     ] {
         let primary = matches!(cmd, Command::Apply);
         let item = rect(r.x + r.w - right, r.y + 6, width, r.h - 12);
