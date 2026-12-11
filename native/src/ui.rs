@@ -1,3 +1,4 @@
+mod ae_performance;
 mod art;
 mod dashboard;
 mod mapping;
@@ -10,6 +11,7 @@ use crate::{
     devices::{self, Controls, Device, MouseChange},
     settings::{self, Settings},
 };
+use devices::peripherals::ae64;
 use devices::peripherals::{AeLayout, AeMapping, LightChange, RogChange};
 use motion::Transition;
 use paint::*;
@@ -75,6 +77,7 @@ enum Detail {
     Dpi(devices::Dpi),
     Light(devices::peripherals::Lights),
     AeKeys(AeLayout),
+    AePerformance(ae64::Snapshot),
     Rog(devices::peripherals::RogState),
     DynamicLed(i32, bool),
     Summary,
@@ -88,6 +91,7 @@ enum Change {
     Mouse(MouseChange),
     Light(u8, LightChange),
     AeKeys(AeMapping),
+    AePerformance(ae64::Operation),
     Rog(devices::peripherals::RogChange),
     Led(u8, u8, u8),
 }
@@ -95,10 +99,12 @@ enum Change {
 enum Work {
     Scan,
     Control(String, Controls, Change),
+    AeTravel(String, String, ae64::Key),
 }
 enum Reply {
     Inventory(Vec<Device>),
     Control(String, Result<Detail, String>),
+    AeTravel(String, ae64::Key, Result<ae64::Travel, String>),
     Update(Result<Option<update::Release>, String>),
     UpdateStaged(Result<(), String>),
 }
@@ -135,6 +141,9 @@ fn control(controls: Controls, change: Change) -> Result<Detail, String> {
         )
         .map(Detail::Dpi),
         Controls::Keyboard { path } => match change {
+            Change::AePerformance(operation) => {
+                ae64::performance(&path, operation).map(Detail::AePerformance)
+            }
             Change::AeKeys(action) => {
                 devices::peripherals::ae64_mapping(&path, action).map(Detail::AeKeys)
             }
@@ -201,6 +210,8 @@ enum Action {
     OpenLightColor(String, u8, usize, Color),
     LightArea(u8),
     AeLayer(u8),
+    AePerformance(ae_performance::Command),
+    AeSlider(ae64::Field, u16, u16),
     RogLighting(RogLighting),
     RogPreview(String, u8),
     OpenRogColor(String),
@@ -328,6 +339,7 @@ struct App {
     drag: Option<RangeDrag>,
     tray_move: Option<(i32, i32, i32, i32)>,
     tray_drag: Option<tray_order::Drag>,
+    tray_rows: tray_order::Rows,
     tray_drop_motion: Option<(usize, BoxRect, Instant)>,
     edit: Option<DpiEdit>,
     detail_tab: usize,
@@ -335,6 +347,10 @@ struct App {
     light_area: u8,
     ae_layer: u8,
     ae_layout: Option<(String, AeLayout)>,
+    ae_performance: ae_performance::Editor,
+    ae_slider: Option<ae_performance::Slider>,
+    ae_sample_pending: bool,
+    ae_workspace_sized: bool,
     rog_lighting: Option<RogLighting>,
     binding: mapping::Editor,
     main_detail_scroll: i32,
@@ -417,8 +433,52 @@ impl App {
         self.notice.clear();
         self.edit = None;
         self.binding.change(mapping::Command::CancelCapture);
+        self.ae_performance.cancel_text();
         self.main_detail_scroll = 0;
     }
+    fn size_ae_workspace(&self) {
+        unsafe {
+            if IsZoomed(self.main) != 0 {
+                return;
+            }
+            let mut current: RECT = zeroed();
+            if GetWindowRect(self.main, &mut current) == 0 {
+                return;
+            }
+            let monitor = windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(
+                self.main,
+                MONITOR_DEFAULTTONEAREST,
+            );
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..zeroed()
+            };
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return;
+            }
+            let dpi = GetDpiForWindow(self.main).max(96) as i32;
+            let work = info.rcWork;
+            let old_w = current.right - current.left;
+            let old_h = current.bottom - current.top;
+            let width = old_w.max(1110 * dpi / 96).min(work.right - work.left);
+            let height = old_h.max(720 * dpi / 96).min(work.bottom - work.top);
+            if (width, height) == (old_w, old_h) {
+                return;
+            }
+            let x = (current.left - (width - old_w) / 2).clamp(work.left, work.right - width);
+            let y = (current.top - (height - old_h) / 2).clamp(work.top, work.bottom - height);
+            SetWindowPos(
+                self.main,
+                null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     fn open_settings(&mut self) {
         unsafe {
             let visible = IsWindowVisible(self.prefs) != 0;
@@ -646,6 +706,28 @@ impl App {
         unsafe {
             let eco = self.settings.option("eco", 2, 0) == 1;
             let now = Instant::now();
+            if self.page == MainPage::Details
+                && self.detail_tab == 2
+                && !self.ae_sample_pending
+                && self.pending.is_none()
+                && GetForegroundWindow() == self.main
+                && IsIconic(self.main) == 0
+            {
+                if let Some(id) = self.views[0].selected.as_ref() {
+                    if let Some(key) = self.ae_performance.sample_key(id, now) {
+                        if let Some(Device {
+                            controls: Controls::Keyboard { path },
+                            ..
+                        }) = self.device(id)
+                        {
+                            self.ae_sample_pending = self
+                                .sender
+                                .send(Work::AeTravel(id.clone(), path.clone(), key))
+                                .is_ok();
+                        }
+                    }
+                }
+            }
             let prefs_changed = self.prefs_motion.is_some();
             if self
                 .prefs_motion
@@ -933,6 +1015,27 @@ impl App {
                 Reply::Control(id, detail) => {
                     self.pending = None;
                     let applied = self.pending_change.take();
+                    if matches!(applied, Some(Change::AePerformance(_))) {
+                        if self.ae_performance.id == id {
+                            let result = match detail {
+                                Ok(Detail::AePerformance(snapshot)) => Ok(snapshot),
+                                Err(message) => Err(message),
+                                _ => Err("键盘没有返回性能参数。".into()),
+                            };
+                            if result.is_ok()
+                                && matches!(
+                                    applied,
+                                    Some(Change::AePerformance(ae64::Operation::Apply { .. }))
+                                )
+                            {
+                                self.control_reply =
+                                    Some((id, "已保存并读回板载参数".into(), true));
+                                unsafe { SetTimer(self.main, 25, 2600, None) };
+                            }
+                            self.ae_performance.receive(result);
+                        }
+                        continue;
+                    }
                     if let Some(change) = applied.filter(|c| {
                         !matches!(
                             c,
@@ -1050,6 +1153,10 @@ impl App {
                         }
                         _ => {}
                     }
+                }
+                Reply::AeTravel(id, key, sample) => {
+                    self.ae_sample_pending = false;
+                    self.ae_performance.receive_sample(&id, key, sample);
                 }
                 Reply::Update(result) => {
                     self.update_busy = false;
@@ -1334,6 +1441,7 @@ impl App {
                 });
                 self.edit = None;
                 self.binding.change(mapping::Command::Back);
+                self.ae_performance.cancel_text();
                 self.control_reply = None;
                 if tab == 1 {
                     if let Some(id) = self.views[0].selected.clone().filter(|id| {
@@ -1344,7 +1452,42 @@ impl App {
                         self.request(id, Change::AeKeys(AeMapping::Read(self.ae_layer)));
                     }
                 }
+                if tab == 2
+                    && self.views[0]
+                        .selected
+                        .as_ref()
+                        .and_then(|id| self.device(id))
+                        .is_some_and(|device| matches!(device.controls, Controls::Keyboard { .. }))
+                {
+                    if !self.ae_workspace_sized {
+                        self.ae_workspace_sized = true;
+                        self.size_ae_workspace();
+                    }
+                    if self.views[0].selected.as_deref() != Some(self.ae_performance.id.as_str()) {
+                        self.act(view, Action::AePerformance(ae_performance::Command::Reload));
+                    }
+                }
             }
+            Action::AePerformance(command) => {
+                if self.pending.is_some() || self.page != MainPage::Details || self.detail_tab != 2
+                {
+                    return;
+                }
+                let Some(id) = self.views[0].selected.clone().filter(|id| {
+                    self.device(id)
+                        .is_some_and(|device| matches!(device.controls, Controls::Keyboard { .. }))
+                }) else {
+                    return;
+                };
+                if self.ae_performance.id != id {
+                    self.ae_performance = ae_performance::Editor::default();
+                    self.ae_performance.id = id.clone();
+                }
+                if let Some(operation) = self.ae_performance.command(command) {
+                    self.request(id, Change::AePerformance(operation));
+                }
+            }
+            Action::AeSlider(..) => {}
             Action::AeLayer(layer) => {
                 if self.pending.is_none() {
                     if let Some(id) = self.views[0].selected.clone() {
@@ -1968,8 +2111,17 @@ impl App {
     }
 
     fn drop_tray_card(&mut self, drag: tray_order::Drag, x: i32, y: i32) {
-        if let Some((target, marker, after)) = drag.target(&self.views[drag.view].hits, x, y) {
-            if let (Some(source), Some(target)) = (self.device(&drag.source), self.device(target)) {
+        let target = if drag.view == 1 {
+            self.tray_rows
+                .release(&drag, x, y, Instant::now())
+                .map(|(id, after)| (id, None, after))
+        } else {
+            drag.target(&self.views[drag.view].hits, x, y)
+                .map(|(id, marker, after)| (id.to_owned(), Some(marker), after))
+        };
+        if let Some((target, marker, after)) = target {
+            if let (Some(source), Some(target)) = (self.device(&drag.source), self.device(&target))
+            {
                 let result = self.settings.move_tray_card(
                     &source.clone(),
                     &target.clone(),
@@ -1980,7 +2132,8 @@ impl App {
                     self.notice = format!("托盘排序保存失败 · {error}");
                 } else {
                     self.notice.clear();
-                    self.tray_drop_motion = Some((drag.view, marker, Instant::now()));
+                    self.tray_drop_motion =
+                        marker.map(|marker| (drag.view, marker, Instant::now()));
                 }
                 self.invalidate();
             }
@@ -2151,7 +2304,11 @@ impl App {
             self.main_detail_max_scroll = 0;
             return 0;
         }
-        let bottom = c.height - 49;
+        let ae_panel = active == 2 && matches!(device.controls, Controls::Keyboard { .. });
+        let bottom = c.height - if ae_panel { 55 } else { 49 };
+        if ae_panel {
+            ae_performance::footer(self, c, hits, rect(x, bottom + 7, width, 39));
+        }
         let pending = self.pending.as_deref() == Some(&device.id);
         let message = if pending {
             Some(("正在与设备通信…", false, true))
@@ -2161,7 +2318,7 @@ impl App {
                 .filter(|(id, _, _)| id == &device.id)
                 .map(|(_, msg, ok)| (msg.as_str(), *ok, false))
         };
-        if let Some((label, ok, wait)) = message.filter(|_| !battery_tab) {
+        if let Some((label, ok, wait)) = message.filter(|_| !battery_tab && !ae_panel) {
             let ink = if wait {
                 p.accent
             } else if ok {
@@ -2194,6 +2351,7 @@ impl App {
                 c.offset(0, shift, || {
                     let detail = self.details.get(&device.id);
                     end = match (detail, labels.is_empty(), active) {
+                        _ if ae_panel => ae_performance::draw(self, c, hits, content),
                         (Some(Ok(Detail::Rog(state))), false, 2) => {
                             self.draw_rog_performance(c, hits, content, device, *state)
                         }
@@ -2378,9 +2536,55 @@ impl App {
             self.tray_reveal_selection = false;
         }
         let scroll = self.views[1].scroll.clamp(0, max);
-        let mut y = top - scroll;
+        let viewport = rect(16, top, c.width - 32, bottom - top);
+        let mut next_y = 0;
+        let slots = ids
+            .iter()
+            .map(|id| {
+                let reveal_height = if Some(id) == selected.as_ref() {
+                    (f64::from(full) * reveal).round() as i32
+                } else {
+                    0
+                };
+                let slot = tray_order::Slot {
+                    id: id.clone(),
+                    top: next_y,
+                    height: 62 + reveal_height,
+                };
+                next_y += slot.height;
+                slot
+            })
+            .collect();
+        self.tray_rows.begin_frame(slots, viewport, scroll);
+        let floating = self
+            .tray_drag
+            .as_ref()
+            .filter(|drag| drag.view == 1)
+            .and_then(|drag| {
+                let (x, y) = self.pointer[1]?;
+                self.tray_rows.placement(drag, x, y)
+            });
+        let mut order = (0..ids.len()).collect::<Vec<_>>();
+        if let Some((source, target, _)) = floating {
+            order.remove(source);
+            order.insert(target, source);
+        }
+        let now = Instant::now();
+        let mut position = 0;
+        let rows = order
+            .into_iter()
+            .map(|index| {
+                let slot = &self.tray_rows.slots[index];
+                let (start, height) = (slot.top, slot.height);
+                let y = self
+                    .tray_rows
+                    .place(&ids[index], start, position, time > 0.0, now);
+                position += height;
+                (index, top + y - scroll, height - 62)
+            })
+            .collect::<Vec<_>>();
         let start = hits.len();
-        c.clip(rect(16, top, c.width - 32, (bottom - top).max(0)), || {
+        c.clip(viewport, || {
             if ids.is_empty() {
                 c.center(
                     rect(20, top + 4, c.width - 40, 44),
@@ -2389,19 +2593,28 @@ impl App {
                     p.muted,
                 );
             }
-            for id in &ids {
+            for (index, y, reveal_height) in rows {
+                let id = &ids[index];
                 let Some(d) = self.device(id) else {
                     continue;
                 };
                 let expanded = Some(id) == selected.as_ref();
-                let reveal_height = if expanded {
-                    (f64::from(full) * reveal).round() as i32
-                } else {
-                    0
-                };
                 let frame = rect(17, y, c.width - 34, 56 + reveal_height);
+                if floating.is_some_and(|(source, _, _)| source == index) {
+                    c.translucent(
+                        rect(frame.x, frame.y, frame.w, 56),
+                        15,
+                        p.tint,
+                        106,
+                        Some(p.line),
+                    );
+                    continue;
+                }
                 let hovered = self.pointer[1].is_some_and(|(mx, my)| {
-                    my >= top && my < bottom && rect(frame.x, y, frame.w, 56).contains(mx, my)
+                    floating.is_none()
+                        && my >= top
+                        && my < bottom
+                        && rect(frame.x, y, frame.w, 56).contains(mx, my)
                 });
                 if y + frame.h > top && y < bottom {
                     c.translucent(
@@ -2450,15 +2663,43 @@ impl App {
                         }
                     }
                 }
-                y += 62 + reveal_height;
+            }
+            if let Some((index, _, visual_y)) = floating {
+                if let Some(device) = self.device(&ids[index]) {
+                    let ghost = rect(19, top + visual_y - scroll, c.width - 38, 56);
+                    for (spread, alpha) in [(5, 20), (3, 30), (1, 43)] {
+                        c.translucent(
+                            rect(
+                                ghost.x - spread,
+                                ghost.y + 5 - spread,
+                                ghost.w + spread * 2,
+                                ghost.h + spread * 2,
+                            ),
+                            18,
+                            p.accent,
+                            alpha,
+                            None,
+                        );
+                    }
+                    c.rounded(
+                        ghost,
+                        15,
+                        mix(p.card, p.tint, 0.36),
+                        Some(mix(p.accent, p.line, 0.42)),
+                    );
+                    tray_order::grip(c, rect(ghost.x, ghost.y, 27, ghost.h), true);
+                    draw_row(
+                        c,
+                        rect(ghost.x + 27, ghost.y, ghost.w - 27, ghost.h),
+                        device,
+                        selected.as_ref() == Some(&ids[index]),
+                    );
+                }
             }
         });
         let mut clipped = hits.split_off(start);
         clipped.retain(|(r, _)| r.y >= top && r.y + r.h <= bottom);
         hits.extend(clipped);
-        c.clip(rect(16, top, c.width - 32, bottom - top), || {
-            self.draw_tray_drop(1, c, hits)
-        });
         if max > 0 {
             let travel = (bottom - top - 4).max(1);
             let height = (travel * travel / (travel + max)).max(24);
@@ -3805,7 +4046,7 @@ fn button(
 fn detail_labels(device: &Device) -> &'static [&'static str] {
     match device.controls {
         Controls::Mouse { .. } => &["性能", "按键映射", "电量"],
-        Controls::Keyboard { .. } => &["键盘灯光", "按键映射"],
+        Controls::Keyboard { .. } => &["键盘灯光", "按键映射", "性能"],
         Controls::RogKeyboard {
             product: 0x1a85, ..
         } => &["按键映射", "键盘灯光", "性能", "电量"],
@@ -4072,6 +4313,19 @@ unsafe extern "system" fn window_proc(
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
+            WM_KEYDOWN
+                if view == 0
+                    && app.ae_performance.editing()
+                    && matches!(wparam as u16, VK_ESCAPE | VK_RETURN | VK_TAB) =>
+            {
+                if wparam as u16 == VK_ESCAPE {
+                    app.ae_performance.cancel_text();
+                } else {
+                    app.ae_performance.commit_text();
+                }
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_KEYDOWN => {
                 if wparam as u16 == VK_ESCAPE
                     && app.tray_drag.as_ref().is_some_and(|drag| drag.view == view)
@@ -4146,6 +4400,13 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
+            WM_CHAR if view == 0 && app.ae_performance.editing() => {
+                if let Some(ch) = char::from_u32(wparam as u32) {
+                    app.ae_performance.character(ch);
+                }
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_CHAR if color_view && app.color_hex.is_some() => {
                 let draft = app.color_hex.as_mut().unwrap();
                 if let Some(c) = char::from_u32(wparam as u32) {
@@ -4197,7 +4458,32 @@ unsafe extern "system" fn window_proc(
                     }
                 }
                 app.views[view].focus = None;
-                if let Some((_, Action::TrayReorder(id, _))) = app.views[view]
+                if view == 0 && app.pending.is_none() && app.ae_performance.commit_text() {
+                    if let Some((area, Action::AeSlider(field, min, max))) = app.views[0]
+                        .hits
+                        .iter()
+                        .find(|(r, action)| {
+                            r.contains(x, y) && matches!(action, Action::AeSlider(..))
+                        })
+                        .cloned()
+                    {
+                        let slider = ae_performance::Slider {
+                            area,
+                            field,
+                            min,
+                            max,
+                        };
+                        let value = slider.value(x);
+                        app.act(
+                            view,
+                            Action::AePerformance(ae_performance::Command::Set(field, value)),
+                        );
+                        app.ae_slider = Some(slider);
+                        SetCapture(hwnd);
+                        return 0;
+                    }
+                }
+                if let Some((handle, Action::TrayReorder(id, _))) = app.views[view]
                     .hits
                     .iter()
                     .find(|(r, action)| {
@@ -4209,6 +4495,7 @@ unsafe extern "system" fn window_proc(
                         view,
                         source: id,
                         start_y: y,
+                        grab: y - handle.y,
                     });
                     app.pointer[view] = Some((x, y));
                     SetCapture(hwnd);
@@ -4299,6 +4586,10 @@ unsafe extern "system" fn window_proc(
                 if let Some(drag) = &mut app.drag {
                     drag.update(x);
                 }
+                if let Some(slider) = app.ae_slider.as_ref() {
+                    let command = ae_performance::Command::Set(slider.field, slider.value(x));
+                    app.act(view, Action::AePerformance(command));
+                }
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
@@ -4311,7 +4602,17 @@ unsafe extern "system" fn window_proc(
             WM_LBUTTONUP => {
                 let pressed = app.pressed[view].take();
                 InvalidateRect(hwnd, null(), 0);
-                if let Some((_, _, left, top)) = app.tray_move.take() {
+                if let Some(slider) = app.ae_slider.take() {
+                    let (x, _) = position(hwnd, lparam);
+                    app.act(
+                        view,
+                        Action::AePerformance(ae_performance::Command::Set(
+                            slider.field,
+                            slider.value(x),
+                        )),
+                    );
+                    ReleaseCapture();
+                } else if let Some((_, _, left, top)) = app.tray_move.take() {
                     ReleaseCapture();
                     let mut bounds: RECT = zeroed();
                     GetWindowRect(hwnd, &mut bounds);
@@ -4374,6 +4675,7 @@ unsafe extern "system" fn window_proc(
             WM_CAPTURECHANGED | WM_CANCELMODE => {
                 app.pressed[view] = None;
                 app.drag = None;
+                app.ae_slider = None;
                 app.tray_move = None;
                 app.tray_drag = None;
                 app.card_drag = None;
@@ -4446,7 +4748,7 @@ pub fn run() {
                 Ok(Detail::Light(lights)) => {
                     format!("RGB 槽位 {} · {} 色", lights.selected, lights.colors.len())
                 }
-                Ok(Detail::Summary | Detail::AeKeys(_)) => String::new(),
+                Ok(Detail::Summary | Detail::AeKeys(_) | Detail::AePerformance(_)) => String::new(),
                 Ok(Detail::Rog(state)) => {
                     format!("ROG 板载配置 {} · 灯效 {}", state.profile, state.mode)
                 }
@@ -4629,6 +4931,9 @@ pub fn run() {
                     Work::Control(id, target, change) => {
                         Reply::Control(id, control(target, change))
                     }
+                    Work::AeTravel(id, path, key) => {
+                        Reply::AeTravel(id, key, ae64::travel(&path, key))
+                    }
                 };
                 if return_data.send(reply).is_err() {
                     break;
@@ -4681,6 +4986,7 @@ pub fn run() {
                 drag: None,
                 tray_move: None,
                 tray_drag: None,
+                tray_rows: tray_order::Rows::default(),
                 tray_drop_motion: None,
                 edit: None,
                 detail_tab: 0,
@@ -4688,6 +4994,10 @@ pub fn run() {
                 light_area: 0,
                 ae_layer: 0,
                 ae_layout: None,
+                ae_performance: ae_performance::Editor::default(),
+                ae_slider: None,
+                ae_sample_pending: false,
+                ae_workspace_sized: false,
                 rog_lighting: None,
                 binding: mapping::Editor::default(),
                 main_detail_scroll: 0,

@@ -1,6 +1,8 @@
 use super::{hid, keymap, Controls, Device};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod ae64;
+
 const HARPE: u16 = 0x1b65;
 const AZOTH: u16 = 0x1a85;
 
@@ -714,13 +716,17 @@ pub fn keyboard_change(path: &str, change: Option<LightChange>) -> Result<Lights
 }
 
 fn ae64_handle(path: &str) -> Result<hid::Handle, String> {
+    ae64_board(path).map(|(handle, _)| handle)
+}
+
+fn ae64_board(path: &str) -> Result<(hid::Handle, [u8; 4]), String> {
     let handle = hid::command(path).map_err(|_| "无法打开键盘，请重新连接。")?;
     let info =
         hid::exchange(&handle, 65, &[0, 1, 2], &[0, 1, 2]).ok_or("没有读到 AE64 Pro 板卡信息。")?;
     if info.get(5..9) != Some(&[0, 0x30, 0, 0x0a]) {
         return Err("键盘板卡不在此协议的适配范围。".into());
     }
-    Ok(handle)
+    Ok((handle, info[9..13].try_into().unwrap()))
 }
 
 pub fn keyboard_area_change(
@@ -870,14 +876,17 @@ const AE_ROWS: u8 = 6;
 const AE_COLS: usize = 21;
 
 pub fn ae64_mapping(path: &str, action: AeMapping) -> Result<AeLayout, String> {
+    ae64_layout(&ae64_handle(path)?, action)
+}
+
+fn ae64_layout(handle: &hid::Handle, action: AeMapping) -> Result<AeLayout, String> {
     let layer = match action {
         AeMapping::Read(layer) | AeMapping::Bind { layer, .. } => layer,
     };
     if layer > 3 {
         return Err("AE64 按键层无效。".into());
     }
-    let handle = ae64_handle(path)?;
-    let run = |cmd: &[u8], echo: usize| hid::exchange(&handle, 65, cmd, &cmd[..echo]);
+    let run = |cmd: &[u8], echo: usize| hid::exchange(handle, 65, cmd, &cmd[..echo]);
     let read_rows = |mode: u8, layer: u8, row: u8| {
         run(&[0, 3, mode, layer, row], 5)
             .filter(|reply| reply.len() >= 5 + 2 * AE_COLS)

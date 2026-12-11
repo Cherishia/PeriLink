@@ -1,0 +1,4 @@
+# The root C# sources and PowerShell build script belong to the retired WPF app.
+/*.cs -linguist-detectable
+/build.ps1 -linguist-detectable
+/native/**/*.rs linguist-detectable

@@ -47,7 +47,14 @@ fn main() -> io::Result<()> {
     entry(&mut resources, 0, 0, 0, &[]);
     icon_resources(include_bytes!("../LinkScope.ico"), &mut resources)?;
     let original = include_str!("../LinkScope.manifest");
-    let manifest = original.replace("0.19.1.0", &format!("{}.0", env!("CARGO_PKG_VERSION")));
+    let identity = "<assemblyIdentity version=\"";
+    let (before, rest) = original
+        .split_once(identity)
+        .expect("manifest assembly version");
+    let (_, after) = rest
+        .split_once('"')
+        .expect("end of manifest assembly version");
+    let manifest = format!("{before}{identity}{}.0\"{after}", env!("CARGO_PKG_VERSION"));
     entry(&mut resources, 24, 1, 0, manifest.as_bytes());
     let res = out.join("PeriLink.res");
     fs::write(&res, resources)?;

@@ -221,15 +221,10 @@ pub(super) fn azoth_board(
     }
 }
 
-pub(super) fn ae_board(
-    c: &Canvas,
-    hits: &mut Vec<(BoxRect, Action)>,
-    area: BoxRect,
+pub(in crate::ui) fn ae_key_rects(
+    board: BoxRect,
     layout: &AeLayout,
-    selected: Option<Source>,
-) {
-    let p = c.look;
-    c.rounded(area, 19, mix(p.tint, p.accent, 0.14), None);
+) -> impl Iterator<Item = (&devices::peripherals::AeKey, BoxRect)> {
     let max_x = layout
         .keys
         .iter()
@@ -243,48 +238,67 @@ pub(super) fn ae_board(
         .map(|key| i32::from(key.y) + 4 - top)
         .max()
         .unwrap_or(1);
-    let board = rect(area.x + 9, area.y + 9, area.w - 18, area.h - 18);
-    for key in &layout.keys {
+    layout.keys.iter().map(move |key| {
         let x = i32::from(key.x);
         let y = i32::from(key.y) - top;
         let w = i32::from(key.width);
-        let r = rect(
-            board.x + board.w * x / max_x,
-            board.y + board.h * y / max_y,
-            (board.w * (x + w) / max_x - board.w * x / max_x - 3).max(2),
-            (board.h * (y + 4) / max_y - board.h * y / max_y - 3).max(2),
-        );
+        (
+            key,
+            rect(
+                board.x + board.w * x / max_x,
+                board.y + board.h * y / max_y,
+                (board.w * (x + w) / max_x - board.w * x / max_x - 3).max(2),
+                (board.h * (y + 4) / max_y - board.h * y / max_y - 3).max(2),
+            ),
+        )
+    })
+}
+
+pub(in crate::ui) fn ae_cap_label(key: &devices::peripherals::AeKey, physical: bool) -> String {
+    let label = if physical || matches!(key.current, 0 | 1) {
+        ae_name(key.base)
+    } else {
+        ae_name(key.current)
+    };
+    match label.as_str() {
+        "空格" => "Space",
+        "退格" => "⌫",
+        "左 Ctrl" | "右 Ctrl" => "Ctrl",
+        "左 Win" | "右 Win" => "Win",
+        "左 Alt" | "右 Alt" => "Alt",
+        "左 Shift" | "右 Shift" => "Shift",
+        other if other.starts_with("0x") && key.base == 0x00b6 => "⏮",
+        other if other.starts_with("0x") && key.base == 0x00b5 => "⏭",
+        other if other.starts_with("0x") => "···",
+        _ => return label,
+    }
+    .into()
+}
+pub(super) fn ae_board(
+    c: &Canvas,
+    hits: &mut Vec<(BoxRect, Action)>,
+    area: BoxRect,
+    layout: &AeLayout,
+    selected: Option<Source>,
+) {
+    let p = c.look;
+    c.rounded(area, 19, mix(p.tint, p.accent, 0.14), None);
+    let board = rect(area.x + 9, area.y + 9, area.w - 18, area.h - 18);
+    for (key, r) in ae_key_rects(board, layout) {
         let source = Source::Ae(key.row, key.col);
-        let editable = key.base < 0xf100 && key.current < 0xf100;
-        let label = if matches!(key.current, 0 | 1) {
-            ae_name(key.base)
-        } else {
-            ae_name(key.current)
-        };
-        let label = match label.as_str() {
-            "空格" => "Space",
-            "退格" => "⌫",
-            "左 Ctrl" | "右 Ctrl" => "Ctrl",
-            "左 Win" | "右 Win" => "Win",
-            "左 Alt" | "右 Alt" => "Alt",
-            "左 Shift" | "右 Shift" => "Shift",
-            other if other.starts_with("0x") && key.base == 0x00b6 => "⏮",
-            other if other.starts_with("0x") && key.base == 0x00b5 => "⏭",
-            other if other.starts_with("0x") => "···",
-            other => other,
-        };
-        if editable {
+        let label = ae_cap_label(key, false);
+        if key.base < 0xf100 && key.current < 0xf100 {
             group_select(
                 c,
                 hits,
                 r,
-                label,
+                &label,
                 selected == Some(source),
                 Action::Mapping(Command::Source(source)),
             );
         } else {
             c.rounded(r, 8, p.tint, None);
-            c.center(r, label, 0, p.muted);
+            c.center(r, &label, 0, p.muted);
         }
     }
 }

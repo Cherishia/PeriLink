@@ -26,6 +26,10 @@ impl Transition {
     pub fn active(&self, now: Instant) -> bool {
         now.duration_since(self.started) < self.duration
     }
+
+    pub fn destination(&self) -> f64 {
+        self.to
+    }
 }
 
 #[cfg(test)]

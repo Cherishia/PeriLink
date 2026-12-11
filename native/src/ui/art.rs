@@ -132,6 +132,11 @@ pub(super) fn connection(c: &Canvas, r: BoxRect, link: &str) {
     }
 }
 pub(super) fn brand(c: &Canvas, brand: &str, r: BoxRect) -> bool {
+    if brand.eq_ignore_ascii_case("Everglide") {
+        let side = r.h.min(r.w);
+        let bounds = rect(r.x, r.y + (r.h - side) / 2, side, side);
+        return everglide(c, bounds);
+    }
     let key = format!("brand/{}", brand.to_ascii_uppercase());
     let Some(paths) = shape(&key) else {
         return false;
@@ -154,6 +159,33 @@ pub(super) fn brand(c: &Canvas, brand: &str, r: BoxRect) -> bool {
         })
         .collect::<Vec<_>>();
     c.fill_paths(&scaled, c.look.ink);
+    true
+}
+
+fn everglide(c: &Canvas, bounds: BoxRect) -> bool {
+    static PIXELS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let pixels = PIXELS.get_or_init(|| {
+        // The official favicon contains one 32-bit 32×32 ICO frame.
+        let icon = include_bytes!("everglide.ico");
+        let dib_offset = u32::from_le_bytes(icon[18..22].try_into().unwrap()) as usize;
+        let header_size =
+            u32::from_le_bytes(icon[dib_offset..dib_offset + 4].try_into().unwrap()) as usize;
+        let start = dib_offset + header_size;
+        icon[start..start + 32 * 32 * 4]
+            .chunks_exact(32 * 4)
+            .rev()
+            .flat_map(|row| row.chunks_exact(4))
+            .map(|bgra| {
+                let alpha = u32::from(bgra[3]);
+                let premultiply = |channel: u8| (u32::from(channel) * alpha + 127) / 255;
+                alpha << 24
+                    | premultiply(bgra[2]) << 16
+                    | premultiply(bgra[1]) << 8
+                    | premultiply(bgra[0])
+            })
+            .collect()
+    });
+    c.bitmap_blend(bounds, 32, 32, pixels, 1.0);
     true
 }
 pub(super) fn battery(c: &Canvas, r: BoxRect, seconds: f64) {

@@ -17,7 +17,7 @@ PeriLink 是一款原生 Rust 编写的 Windows 外设工具。把鼠标、键�
 | --- | --- |
 | 耳机和音箱 | 调节 Windows 输出音量和可用麦克风的静音。提供电量的音频设备另有电量页，展示最近读数和 48 小时曲线。 |
 | 已适配的鼠标 | 查看电量和配置。部分型号支持编辑或切换 DPI 档位、回报率、直线修正及按键映射。 |
-| Everglide 江湾 AE64 Pro | 通过 USB 调节主键区和装饰区灯光，读取和编辑键位层。 |
+| Everglide 江湾 AE64 Pro | 通过 USB 调节灯光和键位层。「性能」工作区在键帽上标出设定触发点，可用滑杆或直接输入数值逐键调节触发行程、RT 和两端死区，并查看选中键的实时按压行程和峰值。 |
 | ROG Azoth 夜魔 | 在支持的连接方式下查看电量，并调节已适配的灯光、按键映射和性能选项。 |
 | 手柄和其他无线外设 | 从支持的蓝牙、HID 或 XInput 接口读取连接状态及可用电量。 |
 
@@ -25,9 +25,11 @@ PeriLink 是一款原生 Rust 编写的 Windows 外设工具。把鼠标、键�
 
 通用 USB 鼠标和键盘按 HID 设备类型识别。蓝牙 LE 外设还可按系统报告的设备类别识别，型号名称无需包含「鼠标」或「键盘」。电量来自支持的标准接口或已适配的设备协议。
 
+AE64 Pro 的参数编辑会先保留为草稿。选择「应用到键盘」后，PeriLink 会写入当前板载配置并读回确认。实时检测只在性能页处于前台时进行，可随时暂停。
+
 ## 本地构建
 
-使用 Windows 上的 Rust 工具链运行：
+使用 Windows 上的 Rust 工具链即可构建便携版。
 
 ```powershell
 cargo build --manifest-path native/Cargo.toml --release --locked --bin PeriLink
@@ -35,4 +37,4 @@ cargo build --manifest-path native/Cargo.toml --release --locked --bin PeriLink
 
 生成文件位于 `native/target/release/PeriLink.exe`。把新版放到原目录即可继续使用原配置。便携版的配置与电量历史保存在可执行文件旁的 `LinkScope.ui`、`LinkScope.refresh`、`LinkScope.links`、`LinkScope.readings` 和 `LinkScope.curves`。
 
-品牌素材用于标识设备。来源包括 [Simple Icons](https://github.com/simple-icons/simple-icons)、[LunaFury](https://www.lunafury.games/)、[Sony 字标](https://commons.wikimedia.org/wiki/File:Sony_logo.svg)、[ATK](https://www.atk.store/)、[VGN](https://vgnlab.com/)、[MCHOSE](https://www.mchose.store/)、[雷柏](https://www.rapoo.com/) 和 [GameSir](https://gamesir.com/)。
+品牌素材用于标识设备。来源包括 [Simple Icons](https://github.com/simple-icons/simple-icons)、[LunaFury](https://www.lunafury.games/)、[Sony 字标](https://commons.wikimedia.org/wiki/File:Sony_logo.svg)、[ATK](https://www.atk.store/)、[VGN](https://vgnlab.com/)、[MCHOSE](https://www.mchose.store/)、[雷柏](https://www.rapoo.com/)、[GameSir](https://gamesir.com/) 和 [Everglide 官网图标](http://www.everglide.com.cn/favicon.ico)。

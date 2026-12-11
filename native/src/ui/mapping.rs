@@ -1,7 +1,7 @@
 use super::*;
 use devices::keymap::{self, MOUSE_BUTTONS};
 
-mod boards;
+pub(super) mod boards;
 use boards::{ae_board, azoth_board, mouse_board};
 
 mod editor;
@@ -66,7 +66,7 @@ fn key_label(code: u8) -> &'static str {
     }
 }
 
-fn ae_name(code: u16) -> String {
+pub(super) fn ae_name(code: u16) -> String {
     match code {
         0 | 1 => "未单独设置".into(),
         0xf100..=0xf103 => format!("Fn{}", code & 15),
@@ -301,7 +301,8 @@ fn draw_source(
         Surface::Mouse(None) => mouse_board(c, &mut Vec::new(), area, None),
         Surface::Rog(Some(_)) => azoth_board(c, hits, area, selected),
         Surface::Ae(Some(layout)) => ae_board(c, hits, area, layout, selected),
-        Surface::Ae(None) | Surface::Rog(None) => {}
+        Surface::Rog(None) => azoth_board(c, &mut Vec::new(), area, None),
+        Surface::Ae(None) => {}
     }
     if offline {
         let status_y = r.y + 41 + ae_strip + h;
