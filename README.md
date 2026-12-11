@@ -1,30 +1,38 @@
-# PeriLink · 外设电量
+# PeriLink
 
-PeriLink 是一款轻量的 Windows 无线外设电量工具。它把已适配的蓝牙和 2.4G 设备集中在同一个窗口，鼠标、键盘、音箱、耳机和手柄的电量及最近读取时间一眼可见。设备卡片可以拖动排序、隐藏或恢复，托盘速览可以随时打开。下载 `PeriLink.exe` 即可在 Windows 10/11 上直接运行。
+PeriLink 是一款原生 Rust 编写的 Windows 外设工具。把鼠标、键盘、耳机、音箱和手柄放在同一个面板里，随手看电量，也能直接调支持设备的 DPI、音量、灯光和按键。下载后双击运行，设置和历史记录保存在本机。
 
-[下载 PeriLink.exe](https://github.com/Cherishia/PeriLink/releases/latest/download/PeriLink.exe) · [版本记录](https://github.com/Cherishia/PeriLink/releases) · [反馈问题](https://github.com/Cherishia/PeriLink/issues)
+[下载 PeriLink.exe](https://github.com/Cherishia/PeriLink/releases/latest/download/PeriLink.exe) · [查看发布版本](https://github.com/Cherishia/PeriLink/releases) · [反馈兼容性](https://github.com/Cherishia/PeriLink/issues)
 
-![PeriLink 主界面，使用示例设备数据](docs/perilink-main.png)
+## 设备与托盘
 
-- **电量卡片**可拖动卡片区下方的滑动条横向浏览。卡片全部排开时会收起滑动条。每张卡片显示连接方式、上次成功读取的时间和当前电量。50% 及以上使用绿色，21% 到 49% 使用黄色，20% 及以下使用红色。悬停在有电量的水波卡片上时水面流动。充电时持续流动并显示闪电。
-- **管理设备**位于主界面顶部的「刷新」和「设置」之间。在「显示设备」里上下拖动卡片可排序，拖到另一组可切换显示状态。主界面会立即按新顺序排布，改动自动保存。
-- **窗口**使用 Windows 式右上角按钮。在主页点「刷新」旁的「设置」时，主窗口渐暗，设置面板和内容依次进入。
-- **设置**可以跟随 Windows 的浅色或深色，也可以手动选择。支持自定义主题色、纯色、柔雾和液态玻璃材质，以及月夜、深海、极光、星空、烟雾、微光和柔光七种动态背景。液态玻璃使用半透明底色与下方窗口合成，指针高光可以关闭。
-- **显示样式**里的水波、电量条、圆环和简约会同时应用到主窗口和托盘卡片。省电模式暂停动效，最小化时暂停背景绘制。
-- **托盘**悬停显示电量面板，单击固定，再单击收起。拖住标题可移动面板，松开后保存位置。双击托盘图标打开主窗口，右击打开同主题、同材质的菜单。关闭主窗口可继续在托盘运行。选择「退出 PeriLink」会结束程序。
-- **自动刷新**可选 15、30、60 秒。设置里的「托盘卡片」可以选择要显示的 1 到 8 台设备。
-- **开机自启**默认关闭。托盘右键菜单和设置的「开机自启」都可切换同一个启动项。把新版放在旧版的同一目录可继续使用原配置。更新可执行文件路径后，可在新版设置里开启自启来注册新路径。
+- **主界面**显示连接方式、电量、充电状态和最近读数。可拖动排序或隐藏设备，卡片会随窗口大小调整。接入有线设备时，也可以单独查看它的设置。
+- **托盘**单击图标打开快捷面板，双击进入主窗口。拖动设备行左侧的手柄可改变顺序，拖动标题栏可移动整个面板。两种位置都会保存。
+- **托盘卡片设置**支持自动选择或手动勾选，显示数量可设为 1 到 8 台。手动模式只显示已选设备。设置和托盘共用设备顺序。
+- **外观与更新**支持跟随系统主题、自定义颜色、水波等电量样式以及开机自启。打开「设置 → 更新」可检查 GitHub 新版，并在原位置更新和重启。
 
-兼容标准蓝牙、部分 HID、XInput 和部分 Logitech、Razer、LunaFury、ROG 接收器。电量取决于型号和连接方式。配置和历史保存在程序旁的 `LinkScope.refresh`、`LinkScope.ui`、`LinkScope.readings` 和 `LinkScope.profiles`。
+## 外设控制
 
-ROG Harpe Ace Mini（龙鳞 Ace Mini）通过 ROG OMNI 的 2.4G 配对记录识别，支持读取电量和充电状态。连接多只 ROG OMNI 接收器时，PeriLink 分别读取每只接收器上的配对设备。
+| 设备 | 可用功能 |
+| --- | --- |
+| 耳机和音箱 | 调节 Windows 输出音量和可用麦克风的静音。提供电量的音频设备另有电量页，展示最近读数和 48 小时曲线。 |
+| 已适配的鼠标 | 查看电量和配置。部分型号支持编辑或切换 DPI 档位、回报率、直线修正及按键映射。 |
+| Everglide 江湾 AE64 Pro | 通过 USB 调节主键区和装饰区灯光，读取和编辑键位层。 |
+| ROG Azoth 夜魔 | 在支持的连接方式下查看电量，并调节已适配的灯光、按键映射和性能选项。 |
+| 手柄和其他无线外设 | 从支持的蓝牙、HID 或 XInput 接口读取连接状态及可用电量。 |
 
-支持的设备在 USB 和 2.4G 之间切换时共用电量卡片。合并规则覆盖 LunaFury TYPE33、LUNA33，部分雷蛇无线鼠标，ROG Azoth、Azoth X，以及能读到一致 HID++ 设备身份的罗技外设。共享接收器或同型号设备身份不明确时保留独立卡片。
+电量和可调功能取决于设备型号、固件和当前连接方式。按键映射可以用实体键盘录入，也可以在标准虚拟键盘上点选。小窗口按键区切换，点「放大编辑」可以同时看到主键区、导航区和数字键区。
 
-PeriLink 通过蓝牙固件标识识别采用 Xbox 兼容名称的 GameSir Nova 2 Lite。检测到唯一匹配的 USB 和蓝牙配对记录时，自动沿用同一张设备卡片，切换连接方式时更新卡片上的连接图标。
+通用 USB 鼠标和键盘按 HID 设备类型识别。蓝牙 LE 外设还可按系统报告的设备类别识别，型号名称无需包含「鼠标」或「键盘」。电量来自支持的标准接口或已适配的设备协议。
 
-打开「设置 → 更新」可以检查 GitHub 正式发布。选择「更新并重启」后，PeriLink 会校验下载文件并在原目录更新，继续使用原有配置和历史记录。发布新版时，提高 `LinkScope.manifest` 中的版本，运行 `build.ps1`，并把 `PeriLink.exe` 上传到对应的稳定版标签（例如由 `0.18.3.0` 构建的文件对应 `v0.18.3`）。
+## 本地构建
+
+使用 Windows 上的 Rust 工具链运行：
+
+```powershell
+cargo build --manifest-path native/Cargo.toml --release --locked --bin PeriLink
+```
+
+生成文件位于 `native/target/release/PeriLink.exe`。把新版放到原目录即可继续使用原配置。便携版的配置与电量历史保存在可执行文件旁的 `LinkScope.ui`、`LinkScope.refresh`、`LinkScope.links`、`LinkScope.readings` 和 `LinkScope.curves`。
 
 品牌素材用于标识设备。来源包括 [Simple Icons](https://github.com/simple-icons/simple-icons)、[LunaFury](https://www.lunafury.games/)、[Sony 字标](https://commons.wikimedia.org/wiki/File:Sony_logo.svg)、[ATK](https://www.atk.store/)、[VGN](https://vgnlab.com/)、[MCHOSE](https://www.mchose.store/)、[雷柏](https://www.rapoo.com/) 和 [GameSir](https://gamesir.com/)。
-
-在 Windows PowerShell 中运行 `.\build.ps1` 可生成 `PeriLink.exe`。使用 Windows 自带的 .NET Framework 编译器和 WPF。
