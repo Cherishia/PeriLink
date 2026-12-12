@@ -222,7 +222,7 @@ pub(super) fn draw(
     r: BoxRect,
     device: &Device,
     surface: Surface<'_>,
-) {
+) -> i32 {
     let width = r.w.min(1170);
     let r = rect(r.x + (r.w - width) / 2, r.y, width, r.h);
     let editing = app
@@ -232,17 +232,57 @@ pub(super) fn draw(
         .flatten();
     let motion = app.elapsed() > 0.0;
     let slide = app.binding.slide(motion);
-    c.clip(r, || {
-        if let Some(selected) = editing {
-            draw_target(app, c, hits, r, device, surface, selected, slide);
+    let split =
+        matches!(surface, Surface::Mouse(Some(_))) && width >= 850 && !app.binding.focused();
+    let mut end = r.y;
+    if split || editing.is_none() {
+        let source_w = if split {
+            (r.w * 37 / 100).clamp(315, 355)
         } else {
-            let start = hits.len();
-            c.offset(slide, 0, || draw_source(app, c, hits, r, device, surface));
-            for (hit, _) in &mut hits[start..] {
-                hit.x += slide;
-            }
+            r.w
+        };
+        let source = rect(r.x, r.y, source_w, (r.h - 5).max(264));
+        let shift = if split { 0 } else { slide };
+        let start = hits.len();
+        c.offset(shift, 0, || {
+            end = draw_source(app, c, hits, source, device, surface)
+        });
+        for (hit, _) in &mut hits[start..] {
+            hit.x += shift;
         }
-    });
+    }
+    if let Some(selected) = editing {
+        let offset = if split {
+            (r.w * 37 / 100).clamp(315, 355) + 11
+        } else {
+            0
+        };
+        let target = rect(r.x + offset, r.y, r.w - offset, (r.h - 5).max(352));
+        draw_target(
+            app, c, hits, target, device, surface, selected, slide, split,
+        );
+        end = end.max(target.y + target.h);
+    } else if split {
+        let offset = (r.w * 37 / 100).clamp(315, 355) + 11;
+        let help = rect(r.x + offset, r.y, r.w - offset, 94);
+        panel(c, help);
+        c.text(
+            rect(help.x + 14, help.y + 9, help.w - 28, 31),
+            "鼠标按键映射",
+            3,
+            c.look.ink,
+            false,
+        );
+        c.text(
+            rect(help.x + 14, help.y + 45, help.w - 28, 30),
+            "选择一个按键或滚轮方向来更改动作。",
+            1,
+            c.look.muted,
+            false,
+        );
+        end = end.max(help.y + help.h);
+    }
+    end
 }
 
 fn draw_source(
@@ -252,7 +292,7 @@ fn draw_source(
     r: BoxRect,
     device: &Device,
     surface: Surface<'_>,
-) {
+) -> i32 {
     let p = c.look;
     let x = r.x + 13;
     let w = r.w - 26;
@@ -264,7 +304,7 @@ fn draw_source(
     let ae_strip = if surface.ae() { 38 } else { 0 };
     let offline = !surface.available();
     let bottom = if offline { 34 } else { 0 };
-    let h = (r.h - 44 - ae_strip - bottom).clamp(82, 258);
+    let h = (r.h - 44 - ae_strip - bottom).clamp(177, 228);
     panel(c, rect(r.x, r.y, r.w, 44 + ae_strip + h + bottom));
     c.text(rect(x, r.y + 4, w - 98, 33), title, 3, p.ink, false);
     top_button(
@@ -338,6 +378,7 @@ fn draw_source(
             );
         }
     }
+    r.y + 44 + ae_strip + h + bottom
 }
 
 fn draw_target(
@@ -349,6 +390,7 @@ fn draw_target(
     surface: Surface<'_>,
     selected: Selection,
     slide: i32,
+    split: bool,
 ) {
     let p = c.look;
     let x = r.x + 12;
@@ -366,18 +408,20 @@ fn draw_target(
     let pulse = app.binding.pulse(app.elapsed() > 0.0);
 
     panel(c, rect(r.x, y, r.w, 78));
-    top_button(c, hits, rect(x, y + 7, 91, 27), "‹ 设备按键", Command::Back);
-    top_button(
-        c,
-        hits,
-        rect(x + w - 217, y + 7, 74, 27),
-        if app.binding.focused() {
-            "退出放大"
-        } else {
-            "放大编辑"
-        },
-        Command::Focus,
-    );
+    if !split {
+        top_button(c, hits, rect(x, y + 7, 91, 27), "‹ 设备按键", Command::Back);
+        top_button(
+            c,
+            hits,
+            rect(x + w - 217, y + 7, 74, 27),
+            if app.binding.focused() {
+                "退出放大"
+            } else {
+                "放大编辑"
+            },
+            Command::Focus,
+        );
+    }
     top_button(
         c,
         hits,

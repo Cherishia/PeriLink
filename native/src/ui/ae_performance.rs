@@ -16,6 +16,8 @@ pub(super) enum Command {
     Section(Section),
     Mode(u8),
     Edit(Field),
+    PresetMode(Field),
+    Preset(Field, usize),
     Set(Field, u16),
     Live,
     Apply,
@@ -24,6 +26,7 @@ pub(super) enum Command {
 
 struct Input {
     field: Field,
+    slot: Option<usize>,
     value: String,
     replace: bool,
 }
@@ -36,13 +39,97 @@ pub(super) struct Editor {
     draft: Option<Values>,
     section: Section,
     input: Option<Input>,
+    preset_mode: Option<Field>,
     requested: Option<Key>,
     error: Option<String>,
     triggers: Vec<(Key, u16)>,
     live_paused: bool,
     last_request: Option<Instant>,
-    sample: Option<(ae64::Travel, Instant)>,
+    refresh_on_return: bool,
+    live: LiveTravel,
+}
+
+const TAP_HOLD: Duration = Duration::from_millis(230);
+
+#[derive(Clone, Copy, Default)]
+struct LiveKey {
+    sample: ae64::Travel,
     peak: u16,
+    released: Option<Instant>,
+}
+
+struct LiveTravel {
+    keys: [LiveKey; ae64::KEY_SLOTS],
+    last: Option<Key>,
+    available: bool,
+}
+
+impl Default for LiveTravel {
+    fn default() -> Self {
+        Self {
+            keys: [LiveKey::default(); ae64::KEY_SLOTS],
+            last: None,
+            available: false,
+        }
+    }
+}
+
+impl LiveTravel {
+    fn stop(&mut self) -> bool {
+        if !self.available {
+            return false;
+        }
+        self.available = false;
+        for key in &mut self.keys {
+            key.sample = ae64::Travel::default();
+            key.released = None;
+        }
+        true
+    }
+
+    fn update(&mut self, layout: &AeLayout, frame: &ae64::TravelFrame, now: Instant) -> bool {
+        let mut changed = !self.available;
+        self.available = true;
+        let mut newest = None;
+        let mut deepest = None;
+        for entry in layout.keys.iter().filter(|entry| entry.base < 0xf100) {
+            let pos = Key(entry.row, entry.col);
+            let key = &mut self.keys[pos.slot()];
+            let sample = frame.key(pos);
+            changed |= key.sample != sample;
+            if sample.active() {
+                if !key.sample.active() {
+                    if newest.is_none_or(|(_, distance)| sample.distance > distance) {
+                        newest = Some((pos, sample.distance));
+                    }
+                    key.peak = sample.distance;
+                }
+                key.peak = key.peak.max(sample.distance);
+                key.released = None;
+                if deepest.is_none_or(|(_, distance)| sample.distance > distance) {
+                    deepest = Some((pos, sample.distance));
+                }
+            } else if key.sample.active() {
+                key.released = Some(now);
+            } else if key
+                .released
+                .is_some_and(|at| now.duration_since(at) >= TAP_HOLD)
+            {
+                key.released = None;
+                changed = true;
+            }
+            key.sample = sample;
+        }
+        if let Some((pos, _)) = newest.or_else(|| {
+            let last_is_down = self
+                .last
+                .is_some_and(|key| self.keys[key.slot()].sample.active());
+            deepest.filter(|_| !last_is_down)
+        }) {
+            self.last = Some(pos);
+        }
+        changed
+    }
 }
 
 pub(super) struct Slider {
@@ -81,13 +168,6 @@ impl Editor {
                         self.triggers.push((key, travel));
                     }
                 }
-                if self
-                    .reading
-                    .is_none_or(|reading| reading.key != snapshot.reading.key)
-                {
-                    self.sample = None;
-                    self.peak = 0;
-                }
                 self.reading = Some(snapshot.reading);
                 self.draft = Some(snapshot.reading.values);
                 self.error = None;
@@ -97,31 +177,53 @@ impl Editor {
         self.requested = None;
     }
 
-    pub fn sample_key(&mut self, id: &str, now: Instant) -> Option<Key> {
-        if self.id != id
-            || self.live_paused
-            || self.requested.is_some()
-            || self
-                .last_request
-                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(48))
-        {
-            return None;
-        }
-        let key = self.reading?.key;
-        self.last_request = Some(now);
-        Some(key)
+    pub fn leave_foreground(&mut self) -> bool {
+        self.refresh_on_return |= self.reading.is_some();
+        self.live.stop()
     }
 
-    pub fn receive_sample(&mut self, id: &str, key: Key, sample: Result<ae64::Travel, String>) {
-        if self.id == id
-            && !self.live_paused
-            && self.reading.is_some_and(|reading| reading.key == key)
-        {
-            self.sample = sample.ok().map(|sample| {
-                self.peak = self.peak.max(sample.distance);
-                (sample, Instant::now())
-            });
+    pub fn sync_on_return(&mut self) -> Option<Operation> {
+        if !self.refresh_on_return || self.has_draft() {
+            return None;
         }
+        self.refresh_on_return = false;
+        self.reading.map(|reading| Operation::Reload(reading.key))
+    }
+
+    pub fn should_sample(&mut self, id: &str, now: Instant, eco: bool) -> bool {
+        if self.id != id
+            || self.live_paused
+            || self.layout.is_none()
+            || self.last_request.is_some_and(|last| {
+                now.duration_since(last) < Duration::from_millis(if eco { 95 } else { 28 })
+            })
+        {
+            return false;
+        }
+        self.last_request = Some(now);
+        true
+    }
+
+    pub fn receive_sample(
+        &mut self,
+        id: &str,
+        frame: Result<Box<ae64::TravelFrame>, String>,
+    ) -> bool {
+        if self.id != id || self.live_paused {
+            return false;
+        }
+        match (self.layout.as_ref(), frame) {
+            (Some(layout), Ok(frame)) => self.live.update(layout, &frame, Instant::now()),
+            _ => self.live.stop(),
+        }
+    }
+
+    fn has_draft(&self) -> bool {
+        self.editing()
+            || self
+                .reading
+                .zip(self.draft)
+                .is_some_and(|(reading, draft)| reading.values != draft)
     }
 
     pub fn editing(&self) -> bool {
@@ -151,7 +253,7 @@ impl Editor {
         }
     }
 
-    pub fn commit_text(&mut self) -> bool {
+    pub fn commit_text(&mut self, settings: &mut Settings) -> bool {
         let Some(input) = self.input.as_ref() else {
             return true;
         };
@@ -160,7 +262,20 @@ impl Editor {
         };
         let (min, max) = reading.limits(input.field);
         if let Some(value) = parse_value(&input.value).filter(|value| (min..=max).contains(value)) {
-            draft.set(input.field, value);
+            if let Some(index) = input.slot {
+                let mut values = presets(settings, reading, input.field);
+                values[index] = value;
+                let serialized = values.map(|value| value.to_string()).join(",");
+                if settings
+                    .set(preset_defaults(input.field).0, serialized)
+                    .is_err()
+                {
+                    self.error = Some("保存预设失败，请重试".into());
+                    return false;
+                }
+            } else {
+                draft.set(input.field, value);
+            }
             self.input = None;
             self.error = None;
             true
@@ -174,9 +289,10 @@ impl Editor {
         }
     }
 
-    pub fn command(&mut self, command: Command) -> Option<Operation> {
+    pub fn command(&mut self, command: Command, settings: &mut Settings) -> Option<Operation> {
         match command {
             Command::Reload => {
+                self.refresh_on_return = false;
                 self.cancel_text();
                 self.error = None;
                 Some(
@@ -188,17 +304,13 @@ impl Editor {
                 if self.reading.is_some_and(|reading| reading.key == key) {
                     return None;
                 }
-                if self
-                    .reading
-                    .zip(self.draft)
-                    .is_some_and(|(reading, draft)| reading.values != draft)
-                    || self.editing()
-                {
+                if self.has_draft() {
                     self.error = Some("请先应用或撤销当前按键的修改".into());
                     return None;
                 }
                 self.error = None;
                 self.requested = Some(key);
+                self.preset_mode = None;
                 Some(Operation::Read(key))
             }
             Command::Reset => {
@@ -209,22 +321,44 @@ impl Editor {
             }
             Command::Live => {
                 self.live_paused = !self.live_paused;
-                self.sample = None;
-                self.peak = 0;
+                self.live = LiveTravel::default();
+                self.last_request = None;
                 None
             }
-            _ if !self.commit_text() => None,
+            _ if !self.commit_text(settings) => None,
             Command::Section(section) => {
                 self.section = section;
+                self.preset_mode = None;
                 None
             }
             Command::Edit(field) => {
                 if let Some(draft) = self.draft {
                     self.input = Some(Input {
                         field,
+                        slot: None,
                         value: mm(draft.value(field)),
                         replace: true,
                     });
+                }
+                None
+            }
+            Command::PresetMode(field) => {
+                self.preset_mode = (self.preset_mode != Some(field)).then_some(field);
+                None
+            }
+            Command::Preset(field, slot) => {
+                if let (Some(reading), Some(draft)) = (self.reading, self.draft.as_mut()) {
+                    let value = presets(settings, reading, field)[slot];
+                    if self.preset_mode == Some(field) {
+                        self.input = Some(Input {
+                            field,
+                            slot: Some(slot),
+                            value: mm(value),
+                            replace: true,
+                        });
+                    } else {
+                        draft.set(field, value);
+                    }
                 }
                 None
             }
@@ -246,6 +380,47 @@ impl Editor {
                 (expected.values != values).then_some(Operation::Apply { expected, values })
             }
         }
+    }
+}
+
+const FIELD_HEIGHT: i32 = 110;
+
+fn preset_defaults(field: Field) -> (&'static str, [u16; 4]) {
+    match field {
+        Field::Actuation => ("ae-trigger-presets", [200, 1000, 1500, 2000]),
+        Field::FirstTouch => ("ae-first-touch-presets", [200, 500, 1000, 1500]),
+        Field::Press => ("ae-press-presets", [100, 200, 300, 500]),
+        Field::Release => ("ae-release-presets", [100, 200, 300, 500]),
+        Field::TopDeadZone => ("ae-top-dead-zone-presets", [0, 100, 200, 300]),
+        Field::BottomDeadZone => ("ae-bottom-dead-zone-presets", [0, 100, 200, 300]),
+    }
+}
+
+fn presets(settings: &Settings, reading: Reading, field: Field) -> [u16; 4] {
+    let (key, mut defaults) = preset_defaults(field);
+    let (min, max) = reading.limits(field);
+    for (slot, value) in defaults
+        .iter_mut()
+        .zip(settings.value(key).unwrap_or("").split(','))
+    {
+        if let Some(value) = value
+            .parse()
+            .ok()
+            .filter(|value| (min..=max).contains(value))
+        {
+            *slot = value;
+        }
+    }
+    defaults.map(|value| value.clamp(min, max))
+}
+
+fn short_mm(value: u16) -> String {
+    let magnitude = mm(value);
+    let trimmed = magnitude.trim_end_matches('0');
+    if trimmed.ends_with('.') {
+        format!("{trimmed}0")
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -283,11 +458,7 @@ pub(super) fn footer(app: &App, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>, r
     c.translucent(r, 14, p.card, 245, Some(p.line));
     let Some(editor) = editor(app) else { return };
     let busy = app.pending.is_some();
-    let changed = editor
-        .reading
-        .zip(editor.draft)
-        .is_some_and(|(reading, draft)| reading.values != draft)
-        || editor.editing();
+    let changed = editor.has_draft();
     let success = app
         .control_reply
         .as_ref()
@@ -300,7 +471,7 @@ pub(super) fn footer(app: &App, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>, r
     } else if changed {
         "有修改待应用"
     } else {
-        success.unwrap_or("板载设置")
+        success.unwrap_or("板载配置 · 切回此窗口同步")
     };
     let label_w = r.w - 248;
     let ink = if editor.error.is_some() {
@@ -342,28 +513,52 @@ fn key_grid(
 ) {
     let p = c.look;
     let selected = editor.requested.unwrap_or(reading.key);
-    let bed = mix(rgb(21, 31, 40), p.accent, 0.15);
-    let active = mix(rgb(108, 226, 194), p.hue, 0.22);
-    c.rounded(area, 15, bed, Some(mix(bed, WHITE, 0.10)));
-    let grid = rect(area.x + 10, area.y + 10, area.w - 20, area.h - 20);
+    let bed = mix(rgb(17, 25, 31), p.accent, 0.10);
+    let selection = mix(rgb(158, 182, 232), p.hue, 0.30);
+    let glow = rgb(125, 236, 182);
+    c.rounded(area, 16, bed, Some(mix(bed, WHITE, 0.13)));
+    let grid = rect(area.x + 10, area.y + 11, area.w - 20, area.h - 22);
     for (key, item) in mapping::boards::ae_key_rects(grid, layout) {
         let pos = Key(key.row, key.col);
         let is_selected = pos == selected;
         let hot = c.pointer.is_some_and(|(x, y)| item.contains(x, y));
         let editable = key.base < 0xf100;
-        let fill = if is_selected {
-            mix(bed, active, 0.34)
+        let live = editor.live.keys[pos.slot()];
+        let down = editable && live.sample.active();
+        let show_travel = editable && (down || live.released.is_some());
+        let base = mix(bed, WHITE, if hot && editable { 0.17 } else { 0.08 });
+        let fill = if down && live.sample.pressed == Some(true) {
+            mix(base, glow, 0.28)
+        } else if show_travel {
+            mix(base, glow, if down { 0.18 } else { 0.10 })
+        } else if is_selected {
+            mix(base, selection, 0.17)
         } else {
-            mix(bed, WHITE, if hot && editable { 0.19 } else { 0.10 })
+            base
         };
         let border = if is_selected {
-            active
+            selection
+        } else if show_travel {
+            mix(base, glow, if down { 0.80 } else { 0.34 })
         } else {
-            mix(bed, WHITE, 0.20)
+            mix(bed, WHITE, 0.16)
         };
         c.rounded(item, 5, fill, Some(border));
+        if down && item.w > 17 {
+            let w = (item.w - 10) * i32::from(live.sample.distance.min(reading.max_travel))
+                / i32::from(reading.max_travel);
+            if w > 0 {
+                c.rounded(rect(item.x + 5, item.y + item.h - 4, w, 2), 1, glow, None);
+            }
+        }
         let label = mapping::boards::ae_cap_label(key, true);
-        let threshold = if pos == reading.key {
+        let value = if show_travel {
+            Some(if down {
+                live.sample.distance
+            } else {
+                live.peak
+            })
+        } else if pos == reading.key {
             Some(draft.trigger())
         } else {
             editor
@@ -371,31 +566,34 @@ fn key_grid(
                 .iter()
                 .find_map(|(key, value)| (*key == pos).then_some(*value))
         };
-        let threshold = threshold.filter(|_| item.w >= 29 && item.h >= 27);
+        let compact = item.w < 29;
+        let value = value.filter(|_| item.h >= 26 && (!compact || show_travel));
         let cap_ink = if editable {
             WHITE
         } else {
             mix(bed, WHITE, 0.44)
         };
-        if let Some(threshold) = threshold {
+        if let Some(value) = value {
+            let value = if compact {
+                format!("{:.2}", f32::from(value) / 1000.0)
+            } else {
+                mm(value)
+            };
+            c.center(rect(item.x, item.y, item.w, item.h / 2), &label, 1, cap_ink);
             c.center(
-                rect(item.x, item.y + 1, item.w, item.h / 2),
-                &label,
-                1,
-                cap_ink,
-            );
-            c.center(
-                rect(item.x, item.y + item.h / 2, item.w, item.h / 2 - 1),
-                &mm(threshold),
-                0,
-                if is_selected {
-                    active
+                rect(item.x, item.y + item.h / 2 - 1, item.w, item.h / 2 - 1),
+                &value,
+                usize::from(show_travel && !compact),
+                if show_travel {
+                    glow
+                } else if is_selected {
+                    selection
                 } else {
-                    mix(bed, WHITE, 0.71)
+                    mix(bed, WHITE, 0.59)
                 },
             );
         } else {
-            c.center(item, &label, 0, cap_ink);
+            c.center(item, &label, 0, if show_travel { glow } else { cap_ink });
         }
         if !busy && editable {
             hits.push((item, Action::AePerformance(Command::Key(pos))));
@@ -408,56 +606,88 @@ fn live_meter(
     hits: &mut Vec<(BoxRect, Action)>,
     r: BoxRect,
     editor: &Editor,
+    layout: &AeLayout,
     reading: Reading,
-    draft: Values,
 ) {
     let p = c.look;
-    let meter = rect(r.x + 12, r.y + 58, r.w - 24, 10);
-    let live = editor
-        .sample
-        .filter(|(_, at)| at.elapsed() < Duration::from_millis(500))
-        .map(|(sample, _)| sample);
-    let status = match (editor.live_paused, live.and_then(|s| s.pressed)) {
-        (true, _) => "实时检测已暂停",
-        (_, Some(true)) => "已触发",
-        (_, Some(false)) => "未触发",
-        _ => "等待键盘读数",
+    let last = editor.live.last.and_then(|pos| {
+        layout
+            .keys
+            .iter()
+            .find(|key| Key(key.row, key.col) == pos)
+            .map(|key| {
+                (
+                    mapping::boards::ae_cap_label(key, true),
+                    editor.live.keys[pos.slot()],
+                )
+            })
+    });
+    let sample = last
+        .as_ref()
+        .filter(|_| editor.live.available)
+        .map(|(_, key)| key.sample);
+    let (label, distance, peak) = last.as_ref().map_or(
+        ("等待实体按键".to_owned(), "—".to_owned(), "—".to_owned()),
+        |(key, state)| {
+            (
+                format!("{key} · 最近按键"),
+                sample.map_or_else(
+                    || "—".to_owned(),
+                    |sample| format!("{} mm", mm(sample.distance)),
+                ),
+                format!("{} mm", mm(state.peak)),
+            )
+        },
+    );
+    let accent = p.energy(100).0;
+    let status = match (editor.live_paused, editor.live.available, sample) {
+        (true, _, _) => "已暂停",
+        (_, false, _) => "等待键盘",
+        (_, _, Some(travel)) if travel.pressed == Some(true) => "已触发",
+        (_, _, Some(travel)) if travel.active() => "按压中",
+        (_, _, Some(_)) => "已松开",
+        _ => "检测中",
     };
-    let travel = live.map_or_else(|| "—".to_owned(), |s| format!("{} mm", mm(s.distance)));
-    let level = live.map_or(0, |s| s.distance);
-    let marker = |value: u16| {
-        meter.x + meter.w * i32::from(value.min(reading.max_travel)) / i32::from(reading.max_travel)
-    };
-    let accent = if live.is_some_and(|sample| sample.pressed == Some(true)) {
-        p.energy(100).0
-    } else {
-        p.accent
-    };
+    let meter = rect(r.x + 13, r.y + 67, r.w - 26, 6);
+    let bar_w = sample.map_or(0, |sample| {
+        meter.w * i32::from(sample.distance.min(reading.max_travel)) / i32::from(reading.max_travel)
+    });
     c.text(
-        rect(r.x + 12, r.y + 2, r.w - 105, 22),
-        "实时按压行程",
-        1,
-        p.muted,
+        rect(r.x + 13, r.y + 2, r.w - 191, 24),
+        &label,
+        2,
+        p.ink,
         false,
     );
     c.text(
-        rect(r.x + 12, r.y + 25, (r.w / 2).max(100), 28),
-        &travel,
+        rect(r.x + 13, r.y + 29, r.w / 2, 32),
+        &distance,
         3,
         p.ink,
         false,
     );
     c.text(
-        rect(r.x + r.w / 2, r.y + 25, r.w / 2 - 12, 28),
+        rect(r.x + r.w / 2, r.y + 29, r.w / 2 - 13, 32),
+        &format!("峰值  {peak}"),
+        1,
+        p.muted,
+        true,
+    );
+    c.text(
+        rect(r.x + r.w - 170, r.y + 3, 72, 24),
         status,
         1,
-        accent,
+        if editor.live.available {
+            accent
+        } else {
+            p.muted
+        },
         true,
     );
     dashboard::chip(
         c,
         hits,
-        rect(r.x + r.w - 82, r.y + 2, 70, 24),
+        rect(r.x + r.w - 84, r.y + 3, 71, 24),
         if editor.live_paused {
             "继续检测"
         } else {
@@ -466,30 +696,10 @@ fn live_meter(
         0,
         Action::AePerformance(Command::Live),
     );
-    c.rounded(meter, 5, p.line, None);
-    if level > 0 {
-        c.rounded(
-            rect(meter.x, meter.y, marker(level) - meter.x, meter.h),
-            5,
-            accent,
-            None,
-        );
+    c.rounded(meter, 3, p.line, None);
+    if bar_w > 0 {
+        c.rounded(rect(meter.x, meter.y, bar_w, meter.h), 3, accent, None);
     }
-    let set = marker(draft.trigger());
-    c.rounded(rect(set - 1, meter.y - 4, 2, meter.h + 8), 1, p.ink, None);
-    c.text(
-        rect(meter.x, r.y + 70, meter.w, 20),
-        &format!(
-            "设定 {} mm    峰值 {} mm",
-            mm(draft.trigger()),
-            mm(editor.peak)
-        ),
-        0,
-        p.muted,
-        false,
-    );
-    let end = format!("{} mm", mm(reading.max_travel));
-    c.text(rect(meter.x, r.y + 70, meter.w, 20), &end, 0, p.muted, true);
 }
 
 fn settings_field(
@@ -502,24 +712,41 @@ fn settings_field(
     field: Field,
     label: &str,
     enabled: bool,
+    presets: [u16; 4],
 ) {
     let p = c.look;
     let (min, max) = reading.limits(field);
     let value = draft.value(field);
     let editing = editor.input.as_ref().filter(|input| input.field == field);
-    let text = editing.map_or_else(|| mm(value), |input| input.value.clone());
+    let editing_value = editing.filter(|input| input.slot.is_none());
+    let text = editing_value.map_or_else(|| mm(value), |input| input.value.clone());
     let input = rect(r.x + r.w - 85, r.y, 85, 27);
     c.text(rect(r.x, r.y, r.w - 92, 27), label, 2, p.ink, false);
     c.rounded(
         input,
         8,
-        if editing.is_some() { p.tint } else { p.sheet },
-        Some(if editing.is_some() { p.accent } else { p.line }),
+        if editing_value.is_some() {
+            p.tint
+        } else {
+            p.sheet
+        },
+        Some(if editing_value.is_some() {
+            p.accent
+        } else {
+            p.line
+        }),
     );
-    c.center(input, &format!("{text} mm"), 1, p.ink);
+    let value_text = if editing_value.is_some() {
+        format!("{text}│")
+    } else {
+        format!("{text} mm")
+    };
+    c.center(input, &value_text, 1, p.ink);
     let hit = rect(r.x, r.y + 29, r.w, 21);
     let bar = rect(hit.x + 7, hit.y + 8, hit.w - 14, 5);
-    let distance = bar.w * i32::from(value.clamp(min, max) - min) / i32::from(max - min).max(1);
+    let position =
+        |v: u16| bar.w * i32::from(v.clamp(min, max) - min) / i32::from(max - min).max(1);
+    let distance = position(value);
     c.rounded(bar, 3, p.line, None);
     if distance > 0 {
         c.rounded(rect(bar.x, bar.y, distance, bar.h), 3, p.accent, None);
@@ -530,6 +757,17 @@ fn settings_field(
         p.card,
         Some(p.accent),
     );
+    let selected = presets.iter().position(|&preset| preset == value);
+    for (index, preset) in presets.into_iter().enumerate() {
+        let x = bar.x + position(preset);
+        let active = selected == Some(index);
+        c.rounded(
+            rect(x - 1, bar.y + 8, 2, if active { 5 } else { 3 }),
+            1,
+            if active { p.accent } else { p.line },
+            None,
+        );
+    }
     c.text(rect(r.x, r.y + 49, r.w, 19), &mm(min), 0, p.muted, false);
     c.text(
         rect(r.x, r.y + 49, r.w, 19),
@@ -538,9 +776,43 @@ fn settings_field(
         p.muted,
         true,
     );
+    let mode = editor.preset_mode == Some(field);
+    let edit = rect(r.x + (r.w - 93) / 2, r.y + 49, 93, 21);
     if enabled {
         hits.push((input, Action::AePerformance(Command::Edit(field))));
         hits.push((hit, Action::AeSlider(field, min, max)));
+        dashboard::chip(
+            c,
+            hits,
+            edit,
+            if mode { "完成编辑" } else { "编辑预设" },
+            if mode { 1 } else { 0 },
+            Action::AePerformance(Command::PresetMode(field)),
+        );
+    }
+    let span = r.w + 5;
+    for (i, preset) in presets.into_iter().enumerate() {
+        let left = r.x + span * i as i32 / 4;
+        let right = r.x + span * (i + 1) as i32 / 4 - 5;
+        let area = rect(left, r.y + 74, right - left, 29);
+        let edited = editing.filter(|input| input.slot == Some(i));
+        let label = edited.map_or_else(|| short_mm(preset), |input| format!("{}│", input.value));
+        if enabled {
+            dashboard::choice(
+                c,
+                hits,
+                area,
+                &label,
+                if mode {
+                    edited.is_some()
+                } else {
+                    selected == Some(i)
+                },
+                Action::AePerformance(Command::Preset(field, i)),
+            );
+        } else {
+            c.center(area, &label, 0, p.muted);
+        }
     }
 }
 
@@ -583,13 +855,13 @@ pub(super) fn draw(app: &App, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>, r: 
         r.w
     };
     let board_w = if side { r.w - panel_w - 12 } else { r.w };
-    let board_h = (board_w * 30 / 100).clamp(145, 265);
-    let visual = rect(r.x, r.y, board_w, board_h + 139);
+    let board_h = (board_w * 30 / 100).clamp(169, 265);
+    let visual = rect(r.x, r.y, board_w, board_h + 149);
     pane(visual);
     c.text(
-        rect(visual.x + 13, visual.y + 3, board_w - 191, 33),
-        "键位触发点 · mm",
-        2,
+        rect(visual.x + 13, visual.y + 4, board_w - 191, 27),
+        "实时键盘",
+        3,
         p.ink,
         false,
     );
@@ -599,6 +871,13 @@ pub(super) fn draw(app: &App, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>, r: 
         0,
         p.muted,
         true,
+    );
+    c.text(
+        rect(visual.x + 13, visual.y + 30, board_w - 26, 19),
+        "亮色读数是实时行程，灰色读数是设定触发点（mm）",
+        0,
+        p.muted,
+        false,
     );
     let expand = if unsafe { IsZoomed(app.main) } == 0 {
         "放大编辑"
@@ -613,15 +892,15 @@ pub(super) fn draw(app: &App, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>, r: 
         0,
         Action::Maximize,
     );
-    let board = rect(visual.x + 9, visual.y + 39, board_w - 18, board_h);
+    let board = rect(visual.x + 9, visual.y + 53, board_w - 18, board_h);
     key_grid(c, hits, board, layout, editor, reading, draft, busy);
     live_meter(
         c,
         hits,
-        rect(visual.x, board.y + board.h + 5, board_w, 91),
+        rect(visual.x, board.y + board.h + 7, board_w, 82),
         editor,
+        layout,
         reading,
-        draft,
     );
 
     let panel_x = if side { r.x + board_w + 12 } else { r.x };
@@ -639,11 +918,8 @@ pub(super) fn draw(app: &App, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>, r: 
         ],
     };
     let rt = editor.section == Section::Rapid;
-    let panel_h = (119 + fields.len() as i32 * 73 + if rt { 38 } else { 0 }).max(if side {
-        visual.h
-    } else {
-        0
-    });
+    let panel_h = (102 + fields.len() as i32 * FIELD_HEIGHT + if rt { 38 } else { 0 })
+        .max(if side { visual.h } else { 0 });
     pane(rect(panel_x, panel_y, panel_w, panel_h));
     let label = layout
         .keys
@@ -655,7 +931,7 @@ pub(super) fn draw(app: &App, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>, r: 
         );
     c.text(
         rect(panel_x + 13, panel_y + 8, panel_w - 26, 28),
-        &format!("{label} 键调校"),
+        &format!("按键调校  ·  {label}"),
         3,
         p.ink,
         false,
@@ -719,38 +995,16 @@ pub(super) fn draw(app: &App, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>, r: 
         settings_field(
             c,
             hits,
-            rect(panel_x + 13, y, panel_w - 26, 67),
+            rect(panel_x + 13, y, panel_w - 26, FIELD_HEIGHT),
             editor,
             reading,
             draft,
             field,
             label,
             !busy,
+            presets(&app.settings, reading, field),
         );
-        y += 73;
-    }
-    if editor.section == Section::Travel && !busy {
-        for (i, (value, label)) in [(200, "0.2"), (1000, "1.0"), (1500, "1.5"), (2000, "2.0")]
-            .into_iter()
-            .enumerate()
-        {
-            if value <= reading.max_travel {
-                let step = (panel_w - 24) / 4;
-                let item = rect(panel_x + 12 + i as i32 * step, y, step - 4, 23);
-                dashboard::chip(
-                    c,
-                    hits,
-                    item,
-                    label,
-                    if draft.value(Field::Actuation) == value {
-                        1
-                    } else {
-                        0
-                    },
-                    Action::AePerformance(Command::Set(Field::Actuation, value)),
-                );
-            }
-        }
+        y += FIELD_HEIGHT;
     }
     (panel_y + panel_h).max(visual.y + visual.h)
 }

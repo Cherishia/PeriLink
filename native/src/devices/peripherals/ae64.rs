@@ -107,29 +107,76 @@ pub struct Snapshot {
     pub triggers: Vec<(Key, u16)>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Travel {
     pub distance: u16,
     pub pressed: Option<bool>,
 }
 
-pub fn travel(path: &str, key: Key) -> Result<Travel, String> {
-    let offset = key_offset(key).ok_or("按键坐标无效。")?;
-    let handle = hid::command(path).map_err(|_| "暂时读不到键盘行程。")?;
-    let sample = |kind| {
-        let request = [0, 4, 3, kind, key.0];
-        let reply = hid::exchange(&handle, 65, &request, &request)?;
-        Some(u16::from_le_bytes([reply[offset], reply[offset + 1]]))
+impl Travel {
+    pub fn active(self) -> bool {
+        self.distance != 0 || self.pressed == Some(true)
+    }
+}
+
+pub const KEY_SLOTS: usize = AE_ROWS as usize * AE_COLS;
+
+impl Key {
+    pub fn slot(self) -> usize {
+        usize::from(self.0) * AE_COLS + usize::from(self.1)
+    }
+}
+
+pub struct TravelFrame([Travel; KEY_SLOTS]);
+
+impl TravelFrame {
+    pub fn key(&self, key: Key) -> Travel {
+        self.0[key.slot()]
+    }
+}
+
+fn row_travel(reply: &[u8]) -> Option<[u16; AE_COLS]> {
+    let mut values = [0; AE_COLS];
+    for (value, pair) in values
+        .iter_mut()
+        .zip(reply.get(5..5 + 2 * AE_COLS)?.chunks_exact(2))
+    {
+        *value = u16::from_le_bytes([pair[0], pair[1]]);
+    }
+    Some(values)
+}
+
+pub fn travel(path: &str) -> Result<TravelFrame, String> {
+    let unavailable = "暂时读不到键盘行程。";
+    let handle = hid::command(path).map_err(|_| unavailable)?;
+    let row_report = |row, kind| {
+        let request = [0, 4, 3, kind, row];
+        row_travel(&hid::exchange(&handle, 65, &request, &request)?)
     };
-    let distance = sample(1)
-        .filter(|n| *n <= 10000)
-        .ok_or("暂时读不到键盘行程。")?;
-    let pressed = match sample(3) {
-        Some(0) => Some(false),
-        Some(1) => Some(true),
-        _ => None,
-    };
-    Ok(Travel { distance, pressed })
+    let mut keys = [Travel::default(); KEY_SLOTS];
+    for row in 0..AE_ROWS {
+        let distance = row_report(row, 1).ok_or(unavailable)?;
+        // An idle row does not require another HID transaction for its flags.
+        let state = if distance.iter().any(|value| (1..=10000).contains(value)) {
+            row_report(row, 3)
+        } else {
+            Some([0; AE_COLS])
+        };
+        for col in 0..AE_COLS {
+            if distance[col] <= 10000 {
+                keys[Key(row, col as u8).slot()] = Travel {
+                    distance: distance[col],
+                    pressed: state.and_then(|flags| match flags[col] {
+                        // The driver treats the low nonzero states as actuated.
+                        0 | 8 => Some(false),
+                        1..=7 => Some(true),
+                        _ => None,
+                    }),
+                };
+            }
+        }
+    }
+    Ok(TravelFrame(keys))
 }
 
 fn key_offset(key: Key) -> Option<usize> {
@@ -276,6 +323,19 @@ mod tests {
     use crate::devices::Controls;
 
     #[test]
+    fn travel_reads_each_report_column() {
+        let mut row = [0; 65];
+        for (col, value) in [(0, 3200u16), (10, 526), (20, 1200)] {
+            let offset = key_offset(Key(3, col)).unwrap();
+            row[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        let decoded = row_travel(&row).unwrap();
+        assert_eq!((decoded[0], decoded[10], decoded[20]), (3200, 526, 1200));
+        assert_eq!(decoded.iter().filter(|&&value| value != 0).count(), 3);
+        assert!(row_travel(&row[..46]).is_none());
+    }
+
+    #[test]
     fn travel_changes_keep_unrelated_board_fields() {
         let mut packet = [0; 23];
         packet[15..].copy_from_slice(&[7, 0, 81, 0, 72, 13, 188, 2]);
@@ -302,10 +362,14 @@ mod tests {
         let snapshot = performance(path, Operation::Open).unwrap();
         assert!(snapshot.layout.as_ref().unwrap().keys.len() >= 60);
         assert!(snapshot.triggers.len() >= 60);
-        println!(
-            "Live travel: {:?}",
-            travel(path, snapshot.reading.key).unwrap()
-        );
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            let frame = travel(path).unwrap();
+            for key in &snapshot.layout.as_ref().unwrap().keys {
+                assert!(frame.key(Key(key.row, key.col)).distance <= 10000);
+            }
+        }
+        println!("Ten full keyboard samples took {:?}", start.elapsed());
         println!("AE64 profile and parameters: {:?}", snapshot.reading);
     }
 

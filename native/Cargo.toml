@@ -1,6 +1,6 @@
 [package]
 name = "perilink"
-version = "0.20.9"
+version = "0.20.12"
 edition = "2021"
 
 [lib]

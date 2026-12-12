@@ -319,107 +319,243 @@ pub(super) fn chip(
     hits.push((r, action));
 }
 
+pub(super) fn choice(
+    c: &Canvas,
+    hits: &mut Vec<(BoxRect, Action)>,
+    r: BoxRect,
+    label: &str,
+    selected: bool,
+    action: Action,
+) {
+    let p = c.look;
+    let hot = c.pointer.is_some_and(|(x, y)| r.contains(x, y));
+    let down = c.pressed.is_some_and(|(x, y)| r.contains(x, y));
+    let fill = if selected {
+        mix(
+            p.accent,
+            p.sheet,
+            if down {
+                0.16
+            } else if hot {
+                0.09
+            } else {
+                0.0
+            },
+        )
+    } else if hot {
+        mix(p.sheet, p.tint, 0.60)
+    } else {
+        p.sheet
+    };
+    c.rounded(
+        r,
+        9,
+        fill,
+        Some(if selected || hot { p.accent } else { p.line }),
+    );
+    c.center(
+        rect(r.x, r.y, r.w, r.h - i32::from(selected) * 2),
+        label,
+        1,
+        if selected { p.card } else { p.ink },
+    );
+    if selected {
+        let width = (r.w / 3).clamp(8, 28);
+        c.rounded(
+            rect(r.x + (r.w - width) / 2, r.y + r.h - 4, width, 2),
+            1,
+            p.card,
+            None,
+        );
+    }
+    hits.push((r, action));
+}
+
 pub(super) fn battery_summary(c: &Canvas, r: BoxRect, device: &Device) {
     let p = c.look;
-    c.translucent(r, 17, p.card, 233, Some(p.line));
+    c.translucent(r, 17, p.card, 242, Some(p.line));
     let label = if device.charging {
         "充电中"
     } else if device.retained {
-        "上次读数"
+        "上次电量"
     } else {
         "当前电量"
     };
+    let state = device.last_read.and_then(read_stamp).map_or_else(
+        || {
+            if device.battery.is_some() {
+                "已读取".into()
+            } else {
+                "等待设备上报".into()
+            }
+        },
+        |stamp| format!("上次读取 {stamp}"),
+    );
     c.text(
-        rect(r.x + 14, r.y + 8, r.w - 121, 25),
+        rect(r.x + 15, r.y + 9, r.w - 143, 28),
         label,
-        2,
+        3,
         p.ink,
         false,
     );
-    let stamp = device.last_read.and_then(read_stamp);
-    let state = match (stamp, device.battery) {
-        (Some(stamp), _) => format!("上次读取 {stamp}"),
-        (None, None) => "等待设备上报".into(),
-        _ => "已读取".into(),
-    };
     c.text(
-        rect(r.x + 14, r.y + 35, r.w - 121, 19),
+        rect(r.x + 15, r.y + 38, r.w - 143, 22),
         &state,
-        0,
+        1,
         p.muted,
         false,
     );
     let level = device
         .battery
         .map_or_else(|| "—".into(), |value| format!("{value}%"));
-    let ink = device
+    let (ink, fill) = device
         .battery
         .filter(|_| !device.retained)
-        .map_or(p.muted, |level| p.energy(level).0);
-    let width = art::power_width(&level, 3);
-    art::power(c, r.x + r.w - 15 - width, r.y + 22, &level, ink, 3);
+        .map_or((p.muted, mix(p.muted, p.tint, 0.39)), |level| {
+            p.energy(level)
+        });
+    c.text(
+        rect(r.x + r.w - 133, r.y + 12, 118, 43),
+        &level,
+        5,
+        ink,
+        true,
+    );
+    let meter = rect(r.x + 15, r.y + r.h - 23, r.w - 30, 9);
+    c.rounded(meter, 5, p.line, None);
+    if let Some(level) = device.battery.filter(|level| *level > 0) {
+        c.rounded(
+            rect(
+                meter.x,
+                meter.y,
+                (meter.w * i32::from(level) / 100).max(2),
+                meter.h,
+            ),
+            5,
+            fill,
+            None,
+        );
+    }
+}
+
+fn battery_axis(low: u8, high: u8) -> (i32, i32, i32) {
+    let low = i32::from(low);
+    let high = i32::from(high);
+    if high - low > 35 {
+        return (0, 100, 25);
+    }
+    let bottom = (low / 10 * 10 - 10).max(0);
+    let top = high.div_euclid(10) * 10 + 10;
+    (bottom.min(80), top.max(bottom + 20).min(100), 10)
 }
 
 pub(super) fn battery_history(c: &Canvas, r: BoxRect, points: &[(u64, u8)]) {
     let p = c.look;
-    c.translucent(r, 17, p.card, 233, Some(p.line));
+    c.translucent(r, 17, p.card, 242, Some(p.line));
     c.text(
-        rect(r.x + 13, r.y + 8, r.w - 26, 23),
+        rect(r.x + 14, r.y + 8, 135, 29),
         "48 小时电量",
-        2,
+        3,
         p.ink,
         false,
     );
-    if points.len() < 2 {
+    let now = settings::unix_seconds();
+    let oldest = now.saturating_sub(settings::SAMPLE_WINDOW);
+    let samples: Vec<_> = points
+        .iter()
+        .copied()
+        .filter(|(at, level)| (oldest..=now).contains(at) && *level <= 100)
+        .collect();
+    let Some(low) = samples.iter().map(|sample| sample.1).min() else {
         c.center(
-            rect(r.x + 12, r.y + 39, r.w - 24, 67),
-            "正在积累电量记录",
+            rect(r.x + 12, r.y + 46, r.w - 24, r.h - 60),
+            "暂无最近 48 小时的电量记录",
             1,
             p.muted,
         );
         return;
-    }
-    let chart = rect(r.x + 37, r.y + 43, r.w - 54, 72);
-    for (text, y) in [
-        ("100", chart.y),
-        ("50", chart.y + chart.h / 2),
-        ("0", chart.y + chart.h),
-    ] {
-        c.text(rect(r.x + 8, y - 8, 23, 16), text, 0, p.muted, true);
+    };
+    let high = samples.iter().map(|sample| sample.1).max().unwrap_or(low);
+    c.text(
+        rect(r.x + 148, r.y + 10, r.w - 162, 25),
+        &format!("最低 {low}% · 最高 {high}%"),
+        1,
+        p.muted,
+        true,
+    );
+    let (bottom, top, step) = battery_axis(low, high);
+    let chart = rect(r.x + 53, r.y + 51, r.w - 71, r.h - 87);
+    let y_at = |level: i32| chart.y + (top - level) * chart.h / (top - bottom);
+    let x_at =
+        |at: u64| chart.x + ((at - oldest) * chart.w as u64 / settings::SAMPLE_WINDOW) as i32;
+    for level in (bottom..=top).step_by(step as usize) {
+        let y = y_at(level);
+        c.text(
+            rect(r.x + 5, y - 9, 39, 18),
+            &format!("{level}%"),
+            0,
+            p.muted,
+            true,
+        );
         c.line(&[(chart.x, y), (chart.x + chart.w, y)], p.line, 1);
     }
-    let now = settings::unix_seconds();
-    let oldest = now.saturating_sub(settings::SAMPLE_WINDOW);
-    let xy = |(t, value): (u64, u8)| {
-        let x = (t.clamp(oldest, now) - oldest) as f64 / settings::SAMPLE_WINDOW as f64;
-        (
-            chart.x + (x * f64::from(chart.w)).round() as i32,
-            chart.y + (100 - i32::from(value)) * chart.h / 100,
-        )
-    };
-    let (ink, _) = p.energy(*points.last().map(|(_, value)| value).unwrap_or(&100));
-    for pair in points.windows(2) {
-        if pair[0].0 < oldest || pair[1].0 - pair[0].0 > 30 * 60 {
-            continue;
-        }
-        c.line(&[xy(pair[0]), xy(pair[1])], ink, 2);
-    }
-    let (x, y) = xy(*points.last().unwrap());
-    c.rounded(rect(x - 3, y - 3, 7, 7), 4, ink, None);
+    let mid = chart.x + chart.w / 2;
+    c.line(&[(mid, chart.y), (mid, chart.y + chart.h)], p.line, 1);
+    let labels_y = chart.y + chart.h + 9;
     c.text(
-        rect(chart.x, r.y + 121, 95, 19),
+        rect(chart.x, labels_y, 77, 20),
         "48 小时前",
         0,
         p.muted,
         false,
     );
+    c.center(rect(mid - 40, labels_y, 80, 20), "24 小时前", 0, p.muted);
     c.text(
-        rect(chart.x + chart.w - 70, r.y + 121, 70, 19),
+        rect(chart.x + chart.w - 55, labels_y, 55, 20),
         "现在",
         0,
         p.muted,
         true,
     );
+    let (ink, line) = p.energy(samples.last().unwrap().1);
+    for group in samples.chunk_by(|a, b| b.0.saturating_sub(a.0) <= 30 * 60) {
+        let coords: Vec<_> = group
+            .iter()
+            .map(|&(at, level)| (x_at(at), y_at(i32::from(level))))
+            .collect();
+        if coords.len() > 1 {
+            let mut area = coords.clone();
+            let base = chart.y + chart.h;
+            area.push((coords.last().unwrap().0, base));
+            area.push((coords[0].0, base));
+            c.clip(chart, || {
+                c.polygon(&area, mix(p.card, line, if p.dark { 0.18 } else { 0.13 }))
+            });
+            c.line(&coords, ink, 2);
+        } else {
+            let (x, y) = coords[0];
+            c.rounded(rect(x - 2, y - 2, 5, 5), 3, ink, None);
+        }
+    }
+    let &(at, latest) = samples.last().unwrap();
+    let (x, y) = (x_at(at), y_at(i32::from(latest)));
+    c.rounded(rect(x - 5, y - 5, 11, 11), 6, ink, Some(p.card));
+}
+
+#[cfg(test)]
+mod battery_tests {
+    use super::battery_axis;
+
+    #[test]
+    fn readable_battery_axis_contains_the_real_range() {
+        for (low, high) in [(91, 100), (100, 100), (0, 0), (55, 66), (42, 78)] {
+            let (bottom, top, tick) = battery_axis(low, high);
+            assert!(bottom <= i32::from(low) && top >= i32::from(high));
+            assert!(0 <= bottom && top <= 100 && top - bottom >= 20);
+            assert_eq!((top - bottom) % tick, 0);
+        }
+        assert_eq!(battery_axis(90, 100), (80, 100, 10));
+    }
 }
 
 pub(super) fn battery_card(d: &Device) -> bool {

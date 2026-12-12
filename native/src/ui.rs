@@ -99,12 +99,12 @@ enum Change {
 enum Work {
     Scan,
     Control(String, Controls, Change),
-    AeTravel(String, String, ae64::Key),
+    AeTravel(String, String),
 }
 enum Reply {
     Inventory(Vec<Device>),
     Control(String, Result<Detail, String>),
-    AeTravel(String, ae64::Key, Result<ae64::Travel, String>),
+    AeTravel(String, Result<Box<ae64::TravelFrame>, String>),
     Update(Result<Option<update::Release>, String>),
     UpdateStaged(Result<(), String>),
 }
@@ -702,32 +702,47 @@ impl App {
         }
     }
 
+    fn ae_workspace_active(&self) -> bool {
+        self.page == MainPage::Details
+            && self.detail_tab == 2
+            && self.views[0].selected.as_deref() == Some(self.ae_performance.id.as_str())
+            && unsafe { GetForegroundWindow() == self.main && IsIconic(self.main) == 0 }
+    }
+
+    fn poll_ae_workspace(&mut self, now: Instant, eco: bool) {
+        if !self.ae_workspace_active() {
+            if self.ae_performance.leave_foreground() {
+                unsafe { InvalidateRect(self.main, null(), 0) };
+            }
+            return;
+        }
+        if self.pending.is_some() || self.ae_sample_pending {
+            return;
+        }
+        let Some(id) = self.views[0].selected.as_ref() else {
+            return;
+        };
+        if let Some(operation) = self.ae_performance.sync_on_return() {
+            self.request(id.clone(), Change::AePerformance(operation));
+        } else if self.ae_performance.should_sample(id, now, eco) {
+            if let Some(Device {
+                controls: Controls::Keyboard { path },
+                ..
+            }) = self.device(id)
+            {
+                self.ae_sample_pending = self
+                    .sender
+                    .send(Work::AeTravel(id.clone(), path.clone()))
+                    .is_ok();
+            }
+        }
+    }
+
     fn animate(&mut self) {
         unsafe {
             let eco = self.settings.option("eco", 2, 0) == 1;
             let now = Instant::now();
-            if self.page == MainPage::Details
-                && self.detail_tab == 2
-                && !self.ae_sample_pending
-                && self.pending.is_none()
-                && GetForegroundWindow() == self.main
-                && IsIconic(self.main) == 0
-            {
-                if let Some(id) = self.views[0].selected.as_ref() {
-                    if let Some(key) = self.ae_performance.sample_key(id, now) {
-                        if let Some(Device {
-                            controls: Controls::Keyboard { path },
-                            ..
-                        }) = self.device(id)
-                        {
-                            self.ae_sample_pending = self
-                                .sender
-                                .send(Work::AeTravel(id.clone(), path.clone(), key))
-                                .is_ok();
-                        }
-                    }
-                }
-            }
+            self.poll_ae_workspace(now, eco);
             let prefs_changed = self.prefs_motion.is_some();
             if self
                 .prefs_motion
@@ -981,7 +996,9 @@ impl App {
         self.invalidate();
     }
     fn replies(&mut self) {
+        let mut full_update = false;
         while let Ok(reply) = self.results.try_recv() {
+            full_update |= !matches!(&reply, Reply::AeTravel(..));
             match reply {
                 Reply::Inventory(devices) => {
                     let now = Instant::now();
@@ -1154,9 +1171,12 @@ impl App {
                         _ => {}
                     }
                 }
-                Reply::AeTravel(id, key, sample) => {
+                Reply::AeTravel(id, frame) => {
                     self.ae_sample_pending = false;
-                    self.ae_performance.receive_sample(&id, key, sample);
+                    if self.ae_workspace_active() && self.ae_performance.receive_sample(&id, frame)
+                    {
+                        unsafe { InvalidateRect(self.main, null(), 0) };
+                    }
                 }
                 Reply::Update(result) => {
                     self.update_busy = false;
@@ -1178,6 +1198,9 @@ impl App {
                     }
                 }
             }
+        }
+        if !full_update {
+            return;
         }
         let selected = self
             .views
@@ -1483,7 +1506,7 @@ impl App {
                     self.ae_performance = ae_performance::Editor::default();
                     self.ae_performance.id = id.clone();
                 }
-                if let Some(operation) = self.ae_performance.command(command) {
+                if let Some(operation) = self.ae_performance.command(command, &mut self.settings) {
                     self.request(id, Change::AePerformance(operation));
                 }
             }
@@ -1933,7 +1956,7 @@ impl App {
         c.text(rect(x, r.y + 39, w, 20), &detail, 1, p.muted, false);
         let step = w / 6;
         for (i, ms) in [15, 20, 25, 30, 35, 40].into_iter().enumerate() {
-            button(
+            dashboard::choice(
                 c,
                 hits,
                 rect(x + i as i32 * step, r.y + 68, step - 5, 30),
@@ -2200,15 +2223,19 @@ impl App {
             if let Some((device, surface)) = mapping::active(self) {
                 let y = 40;
                 c.text(rect(x, y, width, 35), &device.name, 3, p.ink, false);
-                mapping::draw(
-                    self,
-                    c,
-                    hits,
-                    rect(x, y + 41, width, c.height - y - 57),
-                    device,
-                    surface,
+                let viewport = rect(x, y + 41, width, c.height - y - 57);
+                let content = rect(
+                    x,
+                    viewport.y - self.main_detail_scroll,
+                    width - 9,
+                    viewport.h,
                 );
-                self.main_detail_max_scroll = 0;
+                let start = hits.len();
+                let mut end = content.y;
+                c.clip(viewport, || {
+                    end = mapping::draw(self, c, hits, content, device, surface)
+                });
+                self.finish_detail_content(c, hits, viewport, start, end, 0);
                 return 0;
             }
         }
@@ -2270,46 +2297,21 @@ impl App {
         let icon = rect(x + width - 60, 57, 44, 44);
         c.rounded(icon, 14, p.tint, None);
         art::device(c, device, rect(icon.x + 7, icon.y + 7, 30, 30), p.accent);
-        let now = Instant::now();
-        let top = if labels.is_empty() { 129 } else { 177 };
-        if !labels.is_empty() {
-            let slot = if width < 525 { 74 } else { 95 };
-            let tabs = rect(x, 126, slot * labels.len() as i32 + 6, 39);
-            c.rounded(tabs, 13, p.sheet, Some(p.line));
-            let left = x + 3 + (self.tab_position(now) * f64::from(slot)).round() as i32;
-            c.rounded(rect(left, 129, slot - 3, 32), 12, p.tint, None);
-            for (index, label) in labels.iter().enumerate() {
-                let item = rect(x + 3 + index as i32 * slot, 129, slot - 3, 32);
-                if index != active && c.pointer.is_some_and(|(x, y)| item.contains(x, y)) {
-                    c.translucent(item, 12, p.accent, 15, None);
-                }
-                c.center(
-                    item,
-                    label,
-                    2,
-                    if index == active { p.accent } else { p.ink },
-                );
-                hits.push((item, Action::DetailTab(index)));
-            }
-        }
-        if let Some((device, surface)) = mapping::active(self) {
-            mapping::draw(
-                self,
-                c,
-                hits,
-                rect(x, top, width, c.height - top - 13),
-                device,
-                surface,
-            );
-            self.main_detail_max_scroll = 0;
-            return 0;
-        }
+        let rail = width >= 1030 && labels.len() > 1;
+        let (content_x, content_width, top) =
+            self.draw_device_navigation(c, hits, x, width, labels, rail);
         let ae_panel = active == 2 && matches!(device.controls, Controls::Keyboard { .. });
         let bottom = c.height - if ae_panel { 55 } else { 49 };
         if ae_panel {
-            ae_performance::footer(self, c, hits, rect(x, bottom + 7, width, 39));
+            ae_performance::footer(
+                self,
+                c,
+                hits,
+                rect(content_x, bottom + 7, content_width, 39),
+            );
         }
         let pending = self.pending.as_deref() == Some(&device.id);
+        let mapping = mapping::active(self);
         let message = if pending {
             Some(("正在与设备通信…", false, true))
         } else {
@@ -2318,7 +2320,9 @@ impl App {
                 .filter(|(id, _, _)| id == &device.id)
                 .map(|(_, msg, ok)| (msg.as_str(), *ok, false))
         };
-        if let Some((label, ok, wait)) = message.filter(|_| !battery_tab && !ae_panel) {
+        if let Some((label, ok, wait)) =
+            message.filter(|_| !battery_tab && !ae_panel && mapping.is_none())
+        {
             let ink = if wait {
                 p.accent
             } else if ok {
@@ -2326,7 +2330,7 @@ impl App {
             } else {
                 p.energy(10).0
             };
-            let badge = rect(x, bottom + 7, width, 29);
+            let badge = rect(content_x, bottom + 7, content_width, 29);
             c.rounded(badge, 9, mix(p.card, ink, 0.12), None);
             c.text(
                 rect(badge.x + 8, badge.y, badge.w - 16, badge.h),
@@ -2342,8 +2346,13 @@ impl App {
             (1.0 - (self.entered.elapsed().as_secs_f64() / 0.22).min(1.0)).powi(3)
         };
         let shift = (10.0 * remaining).round() as i32;
-        let content = rect(x, top - self.main_detail_scroll, width - 9, bottom - top);
-        let viewport = rect(x, top, width, bottom - top);
+        let content = rect(
+            content_x,
+            top - self.main_detail_scroll,
+            content_width - 9,
+            bottom - top,
+        );
+        let viewport = rect(content_x, top, content_width, bottom - top);
         let start = hits.len();
         let mut end = top;
         c.clip(viewport, || {
@@ -2351,6 +2360,10 @@ impl App {
                 c.offset(0, shift, || {
                     let detail = self.details.get(&device.id);
                     end = match (detail, labels.is_empty(), active) {
+                        _ if mapping.is_some() => {
+                            let (device, surface) = mapping.unwrap();
+                            mapping::draw(self, c, hits, content, device, surface)
+                        }
                         _ if ae_panel => ae_performance::draw(self, c, hits, content),
                         (Some(Ok(Detail::Rog(state))), false, 2) => {
                             self.draw_rog_performance(c, hits, content, device, *state)
@@ -2359,24 +2372,18 @@ impl App {
                         _ => self.draw_detail(c, hits, content, device, false),
                     };
                     if battery_tab || (labels.is_empty() && device.battery.is_some()) {
-                        if audio_tabs {
-                            dashboard::battery_summary(
-                                c,
-                                rect(content.x, end, content.w, 67),
-                                device,
-                            );
-                            end += 70;
-                        }
+                        dashboard::battery_summary(c, rect(content.x, end, content.w, 94), device);
+                        let chart = (content.h - 110).clamp(164, 230);
                         dashboard::battery_history(
                             c,
-                            rect(content.x, end + 7, content.w, 145),
+                            rect(content.x, end + 105, content.w, chart),
                             &device.recent_battery,
                         );
-                        end += 155;
+                        end += 105 + chart;
                     }
                     if !self.notice.is_empty() {
                         c.text(
-                            rect(x + 10, end + 6, width - 20, 27),
+                            rect(content_x + 10, end + 6, content_width - 20, 27),
                             &self.notice,
                             1,
                             p.muted,
@@ -2387,11 +2394,31 @@ impl App {
                 });
             })
         });
+        self.finish_detail_content(c, hits, viewport, start, end, shift);
+        0
+    }
+
+    fn finish_detail_content(
+        &mut self,
+        c: &Canvas,
+        hits: &mut Vec<(BoxRect, Action)>,
+        viewport: BoxRect,
+        start: usize,
+        end: i32,
+        shift: i32,
+    ) {
+        let top = viewport.y;
+        let bottom = top + viewport.h;
         let mut actions = hits.split_off(start);
         for (r, _) in &mut actions {
             r.y += shift;
         }
-        actions.retain(|(r, _)| r.y >= top && r.y + r.h <= bottom);
+        actions.retain(|(r, _)| {
+            r.y >= top
+                && r.y + r.h <= bottom
+                && r.x >= viewport.x
+                && r.x + r.w <= viewport.x + viewport.w
+        });
         hits.extend(actions);
         self.main_detail_max_scroll = (end + self.main_detail_scroll + 5 - bottom).max(0);
         if self.main_detail_scroll > self.main_detail_max_scroll {
@@ -2399,18 +2426,114 @@ impl App {
             self.invalidate();
         }
         if self.main_detail_max_scroll > 0 {
-            let scroll = rect(x + width - 4, top + 3, 4, bottom - top - 7);
-            let length = (scroll.h * scroll.h / (scroll.h + self.main_detail_max_scroll)).max(26);
+            let scroll = rect(
+                viewport.x + viewport.w - 4,
+                top + 3,
+                4,
+                (viewport.h - 7).max(1),
+            );
+            let length =
+                (scroll.h * scroll.h / (scroll.h + self.main_detail_max_scroll)).clamp(1, scroll.h);
             let offset =
                 (scroll.h - length) * self.main_detail_scroll / self.main_detail_max_scroll;
             c.rounded(
                 rect(scroll.x, scroll.y + offset, scroll.w, length),
                 2,
-                mix(p.accent, p.tint, 0.24),
+                mix(c.look.accent, c.look.tint, 0.24),
                 None,
             );
         }
-        0
+    }
+
+    fn draw_device_navigation(
+        &self,
+        c: &Canvas,
+        hits: &mut Vec<(BoxRect, Action)>,
+        x: i32,
+        width: i32,
+        labels: &[&str],
+        rail: bool,
+    ) -> (i32, i32, i32) {
+        if labels.is_empty() {
+            return (x, width, 129);
+        }
+        let p = c.look;
+        let y = 130;
+        let count = labels.len() as i32;
+        let tile_w = if rail {
+            151
+        } else {
+            ((width - 10) / count).min(108)
+        };
+        let tile_h = if rail { 43 } else { 32 };
+        let navigation = rect(
+            x,
+            y,
+            if rail {
+                tile_w + 10
+            } else {
+                tile_w * count + 10
+            },
+            if rail {
+                tile_h * count + 12
+            } else {
+                tile_h + 10
+            },
+        );
+        c.translucent(navigation, 15, p.card, 243, Some(p.line));
+        let item_at = |index: i32| {
+            rect(
+                x + 5 + if rail { 0 } else { index * tile_w },
+                y + 5 + if rail { index * tile_h } else { 0 },
+                tile_w - if rail { 0 } else { 2 },
+                tile_h - if rail { 4 } else { 0 },
+            )
+        };
+        let motion = self
+            .tab_position(Instant::now())
+            .clamp(0.0, f64::from(count - 1));
+        let mut indicator = item_at(0);
+        if rail {
+            indicator.y += (motion * f64::from(tile_h)).round() as i32;
+        } else {
+            indicator.x += (motion * f64::from(tile_w)).round() as i32;
+        }
+        c.rounded(indicator, 10, p.accent, None);
+        for (index, label) in labels.iter().enumerate() {
+            let item = item_at(index as i32);
+            let selected = index == self.detail_tab;
+            if !selected && c.pointer.is_some_and(|(x, y)| item.contains(x, y)) {
+                c.rounded(item, 10, p.tint, None);
+            }
+            let cover = (1.0 - (motion - index as f64).abs()).clamp(0.0, 1.0);
+            let ink = mix(p.ink, p.card, cover);
+            if rail {
+                c.text(
+                    rect(item.x + 15, item.y, item.w - 28, item.h),
+                    label,
+                    2,
+                    ink,
+                    false,
+                );
+                if selected {
+                    c.rounded(
+                        rect(item.x + item.w - 14, item.y + item.h / 2 - 3, 6, 6),
+                        3,
+                        ink,
+                        None,
+                    );
+                }
+            } else {
+                c.center(item, label, 1, ink);
+            }
+            hits.push((item, Action::DetailTab(index)));
+        }
+        if rail {
+            let offset = navigation.w + 12;
+            (x + offset, width - offset, y)
+        } else {
+            (x, width, y + navigation.h + 9)
+        }
     }
     fn draw_tray(&mut self, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>) -> i32 {
         let p = c.look;
@@ -2780,11 +2903,20 @@ impl App {
         match content {
             Some(Ok(Detail::Sound { volume, mute })) => {
                 let base = if tray { 0 } else { 9 };
-                let sound = rect(x, y + base, w, 48);
-                let mic_y = y + base + if volume.is_some() { 56 } else { 0 };
+                let sound = rect(x, y + base, w, if tray { 48 } else { 61 });
+                let mic_y = y
+                    + base
+                    + if volume.is_some() {
+                        sound.h + if tray { 8 } else { 22 }
+                    } else {
+                        0
+                    };
                 let busy = self.pending.is_some();
                 if !tray {
-                    pane(rect(r.x, r.y, r.w, mic_y + 36 - r.y));
+                    if volume.is_some() {
+                        pane(rect(r.x, r.y, r.w, sound.y + sound.h + 6 - r.y));
+                    }
+                    pane(rect(r.x, mic_y - 5, r.w, 44));
                 }
                 if let Some(volume) = volume {
                     let held = if self.pending.as_deref() == Some(device.id.as_str()) {
@@ -2800,7 +2932,12 @@ impl App {
                         .as_ref()
                         .filter(|drag| drag.id == device.id && drag.control == RangeControl::Volume)
                         .map_or(held, |drag| drag.value);
-                    c.rounded(sound, 11, mix(p.card, p.tint, 0.18), Some(p.line));
+                    c.rounded(
+                        sound,
+                        11,
+                        mix(p.card, p.tint, if tray { 0.18 } else { 0.47 }),
+                        Some(p.line),
+                    );
                     c.text(
                         rect(x + 11, sound.y + 4, w - 80, 22),
                         "输出音量",
@@ -2809,13 +2946,18 @@ impl App {
                         false,
                     );
                     c.text(
-                        rect(x + w - 50, sound.y + 7, 39, 32),
+                        rect(x + w - 69, sound.y + 7, 58, 32),
                         &format!("{volume}%"),
-                        2,
+                        if tray { 2 } else { 3 },
                         p.accent,
                         true,
                     );
-                    let slider = rect(x + 12, sound.y + 22, w - 74, 23);
+                    let slider = rect(
+                        x + 12,
+                        sound.y + if tray { 22 } else { 33 },
+                        w - if tray { 74 } else { 24 },
+                        23,
+                    );
                     let amount = slider.w * i32::from(volume) / 100;
                     c.rounded(rect(slider.x, slider.y + 9, slider.w, 4), 2, p.line, None);
                     c.rounded(rect(slider.x, slider.y + 9, amount, 4), 2, p.accent, None);
@@ -2898,7 +3040,7 @@ impl App {
                     0,
                     Action::WebDriver("ms-settings:sound"),
                 );
-                mic_y + 34
+                mic_y + if tray { 34 } else { 39 }
             }
             Some(Ok(Detail::Dpi(state))) => {
                 let all = (1u8 << state.levels.len()) - 1;
@@ -3130,7 +3272,7 @@ impl App {
                     c.text(rect(x, next + 7, w, 22), "回报率", 2, p.ink, false);
                     let step = (w / 4).max(35);
                     for (i, hz) in devices::peripherals::RATES.iter().enumerate() {
-                        button(
+                        dashboard::choice(
                             c,
                             hits,
                             rect(x + i as i32 * step, next + 33, step - 5, 24),
@@ -3144,7 +3286,7 @@ impl App {
                 if let Some(active) = state.snapping {
                     pane(rect(r.x, next, r.w, 52));
                     c.text(rect(x, next + 10, w - 157, 29), "直线修正", 2, p.ink, false);
-                    button(
+                    dashboard::choice(
                         c,
                         hits,
                         rect(x + w - 140, next + 12, 66, 26),
@@ -3152,7 +3294,7 @@ impl App {
                         !active,
                         change(Change::Mouse(MouseChange::Snapping(false))),
                     );
-                    button(
+                    dashboard::choice(
                         c,
                         hits,
                         rect(x + w - 68, next + 12, 66, 26),
@@ -3174,7 +3316,7 @@ impl App {
                     );
                     let step = w / 9;
                     for (i, value) in (-20..=20).step_by(5).enumerate() {
-                        button(
+                        dashboard::choice(
                             c,
                             hits,
                             rect(x + i as i32 * step, next + 35, step - 4, 27),
@@ -3221,12 +3363,12 @@ impl App {
                 c.rounded(tab, 16, p.sheet, None);
                 for (i, label) in ["主键区", "装饰灯 1"].into_iter().enumerate() {
                     if i == 0 || lights.decoration.is_some() {
-                        dashboard::chip(
+                        dashboard::choice(
                             c,
                             hits,
                             rect(tab.x + 2 + i as i32 * 94, tab.y + 2, 92, 28),
                             label,
-                            if usize::from(area) == i { 1 } else { 0 },
+                            usize::from(area) == i,
                             Action::LightArea(i as u8),
                         );
                     }
@@ -3276,7 +3418,7 @@ impl App {
                 );
                 let step = effect_w / cols;
                 for i in 0..count {
-                    dashboard::chip(
+                    dashboard::choice(
                         c,
                         hits,
                         rect(
@@ -3286,7 +3428,7 @@ impl App {
                             30,
                         ),
                         &format!("L{}", i + 1),
-                        if zone.mode == i as u8 { 1 } else { 2 },
+                        zone.mode == i as u8,
                         change(Change::Light(area, LightChange::Effect(i as u8))),
                     );
                 }
@@ -3317,12 +3459,12 @@ impl App {
                 .enumerate()
                 {
                     let on = zone.zones & mask != 0;
-                    dashboard::chip(
+                    dashboard::choice(
                         c,
                         hits,
                         rect(x + control_w - 78 - i as i32 * 79, top + 7, 74, 28),
                         label,
-                        if on { 1 } else { 2 },
+                        on,
                         change(Change::Light(area, LightChange::Zone(mask, !on))),
                     );
                 }
@@ -4321,7 +4463,7 @@ unsafe extern "system" fn window_proc(
                 if wparam as u16 == VK_ESCAPE {
                     app.ae_performance.cancel_text();
                 } else {
-                    app.ae_performance.commit_text();
+                    app.ae_performance.commit_text(&mut app.settings);
                 }
                 InvalidateRect(hwnd, null(), 0);
                 0
@@ -4458,7 +4600,10 @@ unsafe extern "system" fn window_proc(
                     }
                 }
                 app.views[view].focus = None;
-                if view == 0 && app.pending.is_none() && app.ae_performance.commit_text() {
+                if view == 0
+                    && app.pending.is_none()
+                    && app.ae_performance.commit_text(&mut app.settings)
+                {
                     if let Some((area, Action::AeSlider(field, min, max))) = app.views[0]
                         .hits
                         .iter()
@@ -4931,8 +5076,8 @@ pub fn run() {
                     Work::Control(id, target, change) => {
                         Reply::Control(id, control(target, change))
                     }
-                    Work::AeTravel(id, path, key) => {
-                        Reply::AeTravel(id, key, ae64::travel(&path, key))
+                    Work::AeTravel(id, path) => {
+                        Reply::AeTravel(id, ae64::travel(&path).map(Box::new))
                     }
                 };
                 if return_data.send(reply).is_err() {

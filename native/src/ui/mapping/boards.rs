@@ -8,8 +8,20 @@ pub(super) fn mouse_board(
     source: Option<Source>,
 ) {
     let p = c.look;
-    let body = rect(area.x + (area.w - 126) / 2, area.y + 6, 126, area.h - 12);
-    let at = |x: i32, y: i32| (body.x + x, body.y + y);
+    let width = (area.w / 3).clamp(88, 126);
+    let height = (area.h - 13).clamp(155, 196);
+    let body = rect(
+        area.x + (area.w - width) / 2,
+        area.y + (area.h - height) / 2,
+        width,
+        height,
+    );
+    let at = |x: i32, y: i32| (body.x + x * body.w / 126, body.y + y * body.h / 186);
+    let scaled = |x, y, w, h| {
+        let (left, top) = at(x, y);
+        let (right, bottom) = at(x + w, y + h);
+        rect(left, top, right - left, bottom - top)
+    };
     let shade = mix(p.accent, p.shell, if p.dark { 0.62 } else { 0.16 });
     let rim = mix(shade, p.hue, 0.40);
     let pearl = mix(shade, p.sheet, 0.14);
@@ -48,7 +60,7 @@ pub(super) fn mouse_board(
             .into_iter()
             .map(|(x, y)| {
                 (
-                    body.x as f32 + x + ox,
+                    body.x as f32 + x * body.w as f32 / 126. + ox,
                     body.y as f32 + y * body.h as f32 / 186. + oy,
                 )
             })
@@ -66,44 +78,35 @@ pub(super) fn mouse_board(
     c.line_f(&shell, rim, 1.2);
     c.clip_shape(&shell, body, || {
         for (x, slot) in [(7, 0), (65, 1)] {
-            c.rounded(rect(body.x + x, body.y + 6, 54, 75), 19, lit(slot), None);
+            c.rounded(scaled(x, 6, 54, 75), 19, lit(slot), None);
             c.line(&[at(x + 11, 80), at(x + 43, 80)], rim, 1);
         }
     });
-    c.rounded(
-        rect(body.x + 55, body.y + 23, 16, 38),
-        7,
-        mix(shade, p.ink, 0.50),
-        None,
-    );
-    c.rounded(rect(body.x + 58, body.y + 28, 10, 27), 5, lit(2), None);
+    c.rounded(scaled(55, 23, 16, 38), 7, mix(shade, p.ink, 0.50), None);
+    c.rounded(scaled(58, 28, 10, 27), 5, lit(2), None);
     for y in [33, 38, 43, 48] {
         c.line(&[at(60, y), at(66, y)], rim, 1);
     }
     for (slot, b) in [
-        (1, rect(body.x + 73, body.y + 12, 41, 56)),
-        (2, rect(body.x + 53, body.y + 23, 20, 38)),
-        (4, rect(body.x - 2, body.y + 73, 12, 16)),
-        (3, rect(body.x - 2, body.y + 93, 12, 16)),
-        (5, rect(body.x + 56, body.y + 91, 14, 8)),
+        (1, scaled(73, 12, 41, 56)),
+        (2, scaled(53, 23, 20, 38)),
+        (4, scaled(-2, 73, 12, 16)),
+        (3, scaled(-2, 93, 12, 16)),
+        (5, scaled(56, 91, 14, 8)),
     ] {
         if matches!(slot, 3 | 4 | 5) {
             c.rounded(b, 5, lit(slot), Some(rim));
         }
         hits.push((b, Action::Mapping(Command::Source(Source::Mouse(slot)))));
     }
-    c.rounded(
-        rect(body.x + 58, body.y + body.h - 26, 10, 4),
-        2,
-        p.hue,
-        None,
-    );
-    let column = ((area.w - 170) / 2).clamp(67, 147);
+    c.rounded(scaled(58, 160, 10, 4), 2, p.hue, None);
+    let column = ((area.w - body.w - 44) / 2).clamp(67, 147);
+    let row_y = area.y + (area.h - 144) / 2;
     for (slot, row, left, anchor_x, anchor_y) in [
         (0, 0, true, 9, 31),
         (4, 1, true, 1, 81),
         (3, 2, true, 1, 102),
-        (5, 3, true, 4, 126),
+        (5, 3, true, 4, 95),
         (1, 0, false, 117, 28),
         (6, 1, false, 120, 51),
         (2, 2, false, 120, 62),
@@ -115,7 +118,7 @@ pub(super) fn mouse_board(
             } else {
                 area.x + area.w - column - 3
             },
-            area.y + 12 + row * 38,
+            row_y + row * 38,
             column,
             30,
         );
@@ -125,7 +128,7 @@ pub(super) fn mouse_board(
         } else {
             body.x + body.w + 9 + row * 2
         };
-        let ay = body.y + anchor_y;
+        let (ax, ay) = at(anchor_x, anchor_y);
         let line = if source == Some(Source::Mouse(slot)) {
             p.accent
         } else {
@@ -136,7 +139,7 @@ pub(super) fn mouse_board(
                 (border, item.y + 15),
                 (join, item.y + 15),
                 (join, ay),
-                (body.x + anchor_x, ay),
+                (ax, ay),
             ],
             line,
             1,
