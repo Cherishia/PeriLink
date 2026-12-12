@@ -50,7 +50,6 @@ pub(in crate::ui) struct Editor {
     section: KeySection,
     listening: bool,
     focused: bool,
-    undo_maximize: bool,
     transition: Option<(Instant, i32)>,
     pulse: Option<Instant>,
 }
@@ -138,19 +137,16 @@ impl Editor {
         }
     }
 
-    pub fn focus(&mut self, maximize: bool) {
+    pub fn focus(&mut self) {
         self.focused = true;
-        self.undo_maximize = maximize;
         self.transition = Some((Instant::now(), 14));
     }
 
-    pub fn unfocus(&mut self) -> bool {
-        if !self.focused {
-            return false;
+    pub fn unfocus(&mut self) {
+        if self.focused {
+            self.focused = false;
+            self.transition = Some((Instant::now(), -14));
         }
-        self.focused = false;
-        self.transition = Some((Instant::now(), -14));
-        std::mem::take(&mut self.undo_maximize)
     }
 
     pub fn slide(&self, motion: bool) -> i32 {

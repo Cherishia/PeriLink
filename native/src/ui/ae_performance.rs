@@ -879,19 +879,20 @@ pub(super) fn draw(app: &App, c: &Canvas, hits: &mut Vec<(BoxRect, Action)>, r: 
         p.muted,
         false,
     );
-    let expand = if unsafe { IsZoomed(app.main) } == 0 {
-        "放大编辑"
-    } else {
-        "还原窗口"
-    };
-    dashboard::chip(
-        c,
-        hits,
-        rect(visual.x + board_w - 80, visual.y + 6, 71, 25),
-        expand,
-        0,
-        Action::Maximize,
-    );
+    if unsafe { IsZoomed(app.main) } == 0 {
+        dashboard::chip(
+            c,
+            hits,
+            rect(visual.x + board_w - 80, visual.y + 6, 71, 25),
+            if app.editor_restore.is_some() {
+                "退出放大"
+            } else {
+                "放大编辑"
+            },
+            0,
+            Action::ExpandEditor,
+        );
+    }
     let board = rect(visual.x + 9, visual.y + 53, board_w - 18, board_h);
     key_grid(c, hits, board, layout, editor, reading, draft, busy);
     live_meter(

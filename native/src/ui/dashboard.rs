@@ -449,7 +449,36 @@ fn battery_axis(low: u8, high: u8) -> (i32, i32, i32) {
     (bottom.min(80), top.max(bottom + 20).min(100), 10)
 }
 
-pub(super) fn battery_history(c: &Canvas, r: BoxRect, points: &[(u64, u8)]) {
+const BATTERY_LINE_GAP: u64 = 30 * 60;
+
+fn hovered_battery_sample(
+    samples: &[(u64, u8)],
+    (px, py): (i32, i32),
+    position: impl Fn((u64, u8)) -> (i32, i32),
+) -> Option<(u64, u8)> {
+    let nearest = samples.iter().copied().min_by_key(|&sample| {
+        let (x, y) = position(sample);
+        ((x - px).abs(), (y - py).abs(), std::cmp::Reverse(sample.0))
+    })?;
+    let (x, y) = position(nearest);
+    let dx = x - px;
+    let dy = y - py;
+    if dx * dx + dy * dy <= 25 {
+        return Some(nearest);
+    }
+    let right = samples.partition_point(|&sample| position(sample).0 <= px);
+    let left = samples.get(right.checked_sub(1)?)?;
+    let right = samples.get(right)?;
+    (right.0 - left.0 <= BATTERY_LINE_GAP).then_some(nearest)
+}
+
+pub(super) fn battery_history(
+    c: &Canvas,
+    r: BoxRect,
+    viewport: BoxRect,
+    shift: i32,
+    points: &[(u64, u8)],
+) {
     let p = c.look;
     c.translucent(r, 17, p.card, 242, Some(p.line));
     c.text(
@@ -488,6 +517,7 @@ pub(super) fn battery_history(c: &Canvas, r: BoxRect, points: &[(u64, u8)]) {
     let y_at = |level: i32| chart.y + (top - level) * chart.h / (top - bottom);
     let x_at =
         |at: u64| chart.x + ((at - oldest) * chart.w as u64 / settings::SAMPLE_WINDOW) as i32;
+    let position = |(at, level): (u64, u8)| (x_at(at), y_at(i32::from(level)));
     for level in (bottom..=top).step_by(step as usize) {
         let y = y_at(level);
         c.text(
@@ -518,11 +548,8 @@ pub(super) fn battery_history(c: &Canvas, r: BoxRect, points: &[(u64, u8)]) {
         true,
     );
     let (ink, line) = p.energy(samples.last().unwrap().1);
-    for group in samples.chunk_by(|a, b| b.0.saturating_sub(a.0) <= 30 * 60) {
-        let coords: Vec<_> = group
-            .iter()
-            .map(|&(at, level)| (x_at(at), y_at(i32::from(level))))
-            .collect();
+    for group in samples.chunk_by(|a, b| b.0 - a.0 <= BATTERY_LINE_GAP) {
+        let coords: Vec<_> = group.iter().copied().map(position).collect();
         if coords.len() > 1 {
             let mut area = coords.clone();
             let base = chart.y + chart.h;
@@ -537,14 +564,107 @@ pub(super) fn battery_history(c: &Canvas, r: BoxRect, points: &[(u64, u8)]) {
             c.rounded(rect(x - 2, y - 2, 5, 5), 3, ink, None);
         }
     }
-    let &(at, latest) = samples.last().unwrap();
-    let (x, y) = (x_at(at), y_at(i32::from(latest)));
+    let (x, y) = position(*samples.last().unwrap());
     c.rounded(rect(x - 5, y - 5, 11, 11), 6, ink, Some(p.card));
+
+    let Some((px, py)) = c.pointer.filter(|&(x, y)| viewport.contains(x, y)) else {
+        return;
+    };
+    let py = py - shift;
+    if !rect(chart.x - 5, chart.y - 5, chart.w + 11, chart.h + 11).contains(px, py) {
+        return;
+    }
+    let Some(sample) = hovered_battery_sample(&samples, (px, py), position) else {
+        return;
+    };
+    let Some(time) = local_unix_clock(sample.0) else {
+        return;
+    };
+    let (x, y) = position(sample);
+    let top = (viewport.y - shift).max(chart.y);
+    let bottom = (viewport.y + viewport.h - shift).min(chart.y + chart.h);
+    let left = viewport.x.max(r.x) + 6;
+    let right = (viewport.x + viewport.w).min(r.x + r.w) - 6;
+    let (width, height) = (154, 54);
+    if bottom - top < height || right - left < width || !(top..=bottom).contains(&y) {
+        return;
+    }
+    let tooltip_x = if x + 12 + width <= right {
+        x + 12
+    } else {
+        x - 12 - width
+    };
+    let tooltip_y = if y - height - 8 >= top {
+        y - height - 8
+    } else {
+        y + 8
+    };
+    let tooltip = rect(
+        tooltip_x.clamp(left, right - width),
+        tooltip_y.clamp(top, bottom - height),
+        width,
+        height,
+    );
+    let energy = p.energy(sample.1).0;
+    c.line(&[(x, chart.y), (x, chart.y + chart.h)], p.accent, 1);
+    c.rounded(rect(x - 5, y - 5, 11, 11), 6, energy, Some(p.card));
+    c.rounded(tooltip, 11, p.card, Some(p.line));
+    c.text(
+        rect(tooltip.x + 10, tooltip.y + 4, width - 20, 21),
+        &format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+        ),
+        0,
+        p.muted,
+        false,
+    );
+    c.text(
+        rect(tooltip.x + 10, tooltip.y + 24, width - 20, 25),
+        &format!("剩余电量 {}%", sample.1),
+        2,
+        energy,
+        false,
+    );
 }
 
 #[cfg(test)]
 mod battery_tests {
-    use super::battery_axis;
+    use super::{battery_axis, hovered_battery_sample};
+
+    #[test]
+    fn hover_selects_stored_samples_and_respects_gaps() {
+        let samples = [(600, 87), (1200, 86), (7200, 61), (14400, 0)];
+        let position = |(time, level): (u64, u8)| (time as i32 / 60, 100 - i32::from(level));
+        assert_eq!(
+            hovered_battery_sample(&samples, (17, 40), position),
+            Some(samples[1])
+        );
+        assert_eq!(hovered_battery_sample(&samples, (70, 20), position), None);
+        assert_eq!(
+            hovered_battery_sample(&samples, (120, 39), position),
+            Some(samples[2])
+        );
+        assert_eq!(
+            hovered_battery_sample(&samples, (240, 100), position),
+            Some(samples[3])
+        );
+        assert_eq!(hovered_battery_sample(&[], (17, 40), position), None);
+    }
+
+    #[test]
+    fn hover_uses_vertical_distance_when_samples_share_a_pixel() {
+        let samples = [(610, 87), (620, 85), (630, 85)];
+        let position = |(time, level): (u64, u8)| (time as i32 / 60, 100 - i32::from(level));
+        assert_eq!(
+            hovered_battery_sample(&samples, (10, 13), position),
+            Some(samples[0])
+        );
+        assert_eq!(
+            hovered_battery_sample(&samples, (10, 15), position),
+            Some(samples[2])
+        );
+    }
 
     #[test]
     fn readable_battery_axis_contains_the_real_range() {
@@ -1041,16 +1161,16 @@ fn local_clock(ticks: u64) -> Option<windows_sys::Win32::Foundation::SYSTEMTIME>
         Some(local)
     }
 }
+fn local_unix_clock(seconds: u64) -> Option<windows_sys::Win32::Foundation::SYSTEMTIME> {
+    local_clock(621_355_968_000_000_000u64.checked_add(seconds.checked_mul(10_000_000)?)?)
+}
 pub(super) fn clock(ticks: u64) -> Option<String> {
     let t = local_clock(ticks)?;
     Some(format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond))
 }
 fn read_stamp(ticks: u64) -> Option<String> {
     let t = local_clock(ticks)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    let today = local_clock(621_355_968_000_000_000 + now.as_secs() * 10_000_000)?;
+    let today = local_unix_clock(settings::unix_seconds())?;
     if (t.wYear, t.wMonth, t.wDay) == (today.wYear, today.wMonth, today.wDay) {
         clock(ticks)
     } else {

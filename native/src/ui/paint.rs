@@ -24,8 +24,8 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
-            CreateIconIndirect, GetClientRect, IsIconic, UpdateLayeredWindowIndirect, HICON,
-            ICONINFO, ULW_ALPHA, ULW_EX_NORESIZE, UPDATELAYEREDWINDOWINFO,
+            GetClientRect, IsIconic, UpdateLayeredWindowIndirect, ULW_ALPHA, ULW_EX_NORESIZE,
+            UPDATELAYEREDWINDOWINFO,
         },
     },
 };
@@ -350,70 +350,6 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    pub(super) fn icon(look: Palette, paint_art: impl FnOnce(&Canvas)) -> Option<HICON> {
-        unsafe {
-            let graphics = GRAPHICS.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                if slot.is_none() {
-                    *slot = Graphics::create().ok().map(Rc::new);
-                }
-                slot.clone()
-            })?;
-            let (dc, bitmap, old, _) = dib(null_mut(), 32, 32)?;
-            let surface = Surface {
-                dc,
-                bitmap,
-                old,
-                size: SIZE { cx: 32, cy: 32 },
-            };
-            graphics
-                .target
-                .BindDC(
-                    WinDc(dc),
-                    &WinRect {
-                        left: 0,
-                        top: 0,
-                        right: 32,
-                        bottom: 32,
-                    },
-                )
-                .ok()?;
-            graphics.target.SetDpi(96.0, 96.0);
-            graphics.target.SetTransform(&IDENTITY);
-            graphics.target.BeginDraw();
-            graphics.target.Clear(Some(&rgba(0, 0)));
-            let canvas = Canvas {
-                width: 32,
-                height: 32,
-                look,
-                pointer: None,
-                pressed: None,
-                window_alpha: 255,
-                hwnd: null_mut(),
-                surface: None,
-                paint: std::mem::zeroed(),
-                graphics,
-                start: Instant::now(),
-            };
-            paint_art(&canvas);
-            canvas.graphics.target.EndDraw(None, None).ok()?;
-            let mask = CreateBitmap(32, 32, 1, 1, [0u8; 128].as_ptr().cast());
-            if mask.is_null() {
-                return None;
-            }
-            SelectObject(dc, old);
-            let icon = CreateIconIndirect(&ICONINFO {
-                fIcon: 1,
-                xHotspot: 0,
-                yHotspot: 0,
-                hbmMask: mask,
-                hbmColor: surface.bitmap,
-            });
-            DeleteObject(mask);
-            (!icon.is_null()).then_some(icon)
-        }
-    }
-
     pub unsafe fn start(hwnd: HWND, look: Palette) -> Option<Self> {
         let start = Instant::now();
         let mut paint = std::mem::zeroed();
@@ -811,6 +747,17 @@ impl Canvas {
                 );
             }
         }
+    }
+}
+
+pub(super) fn release_surface(hwnd: HWND) {
+    let empty = SURFACES.with(|surfaces| {
+        let mut surfaces = surfaces.borrow_mut();
+        surfaces.remove(&hwnd);
+        surfaces.is_empty()
+    });
+    if empty {
+        GRAPHICS.with(|graphics| *graphics.borrow_mut() = None);
     }
 }
 unsafe fn dib(screen: HDC, w: i32, h: i32) -> Option<(HDC, HBITMAP, HGDIOBJ, *mut u32)> {

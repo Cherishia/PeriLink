@@ -2,6 +2,7 @@ mod ae_performance;
 mod art;
 mod dashboard;
 mod mapping;
+mod mixer;
 mod motion;
 mod paint;
 mod tray_order;
@@ -67,6 +68,66 @@ const MAIN_MIN_SIZE: (i32, i32) = (425, 448);
 const PREFS_MIN_SIZE: (i32, i32) = (446, 423);
 const TRAY_TITLE: &str = "PeriLink · 快速控制";
 const TRAY_MENU_HEIGHT: i32 = 223;
+const MIXER_REFRESH: usize = 26;
+
+fn editor_window_bounds(current: RECT, work: RECT, minimum: (i32, i32), dpi: i32) -> Option<RECT> {
+    let grow = |start: i32, end: i32, work_start: i32, work_end: i32, target: i32| {
+        let previous = end - start;
+        let available = work_end - work_start;
+        let margin = 36 * dpi / 96;
+        let size = previous.max((target * dpi / 96).min(available - 2 * margin));
+        let spare = available - size;
+        if spare < 0 {
+            return (start, end);
+        }
+        let inset = margin.min(spare / 2);
+        let start =
+            (start - (size - previous) / 2).clamp(work_start + inset, work_end - inset - size);
+        (start, start + size)
+    };
+    let (left, right) = grow(
+        current.left,
+        current.right,
+        work.left,
+        work.right,
+        minimum.0,
+    );
+    let (top, bottom) = grow(
+        current.top,
+        current.bottom,
+        work.top,
+        work.bottom,
+        minimum.1,
+    );
+    (right - left > current.right - current.left || bottom - top > current.bottom - current.top)
+        .then_some(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn editor_growth_leaves_room_around_the_window_at_high_dpi() {
+    let work = RECT {
+        left: -1280,
+        top: 0,
+        right: 0,
+        bottom: 768,
+    };
+    let current = RECT {
+        left: -800,
+        top: 10,
+        right: 0,
+        bottom: 630,
+    };
+    let expanded = editor_window_bounds(current, work, (1160, 760), 120).unwrap();
+    assert_eq!((expanded.left, expanded.top), (-1235, 45));
+    assert_eq!((expanded.right, expanded.bottom), (-45, 723));
+    assert!(editor_window_bounds(expanded, work, (1160, 760), 120).is_none());
+}
 
 #[derive(Debug, Clone)]
 enum Detail {
@@ -98,11 +159,13 @@ enum Change {
 
 enum Work {
     Scan,
+    Mix(audio::MixAction),
     Control(String, Controls, Change),
     AeTravel(String, String),
 }
 enum Reply {
     Inventory(Vec<Device>),
+    Mix(bool, Result<audio::Mix, String>),
     Control(String, Result<Detail, String>),
     AeTravel(String, Result<Box<ae64::TravelFrame>, String>),
     Update(Result<Option<update::Release>, String>),
@@ -221,6 +284,8 @@ enum Action {
     ColorArea(BoxRect, bool),
     Minimize,
     Maximize,
+    ExpandEditor,
+    Mixer(mixer::Command),
     WebDriver(&'static str),
     Startup(bool),
 }
@@ -244,6 +309,7 @@ struct DpiEdit {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RangeControl {
     Volume,
+    MixVolume,
     Brightness(u8),
     Speed(u8),
     RogBrightness,
@@ -329,6 +395,8 @@ struct App {
     scanning: bool,
     tray_reveal_selection: bool,
     tray_menu: bool,
+    tray_test_window: bool,
+    mixer: mixer::Panel,
     sender: mpsc::Sender<Work>,
     results: mpsc::Receiver<Reply>,
     updates: mpsc::Sender<Reply>,
@@ -351,6 +419,7 @@ struct App {
     ae_slider: Option<ae_performance::Slider>,
     ae_sample_pending: bool,
     ae_workspace_sized: bool,
+    editor_restore: Option<RECT>,
     rog_lighting: Option<RogLighting>,
     binding: mapping::Editor,
     main_detail_scroll: i32,
@@ -425,7 +494,7 @@ impl App {
             self.open_settings();
             return;
         }
-        self.exit_mapping_focus();
+        self.exit_editor_focus();
         self.page = page;
         self.entered = Instant::now();
         self.views[0].scroll = 0;
@@ -436,14 +505,14 @@ impl App {
         self.ae_performance.cancel_text();
         self.main_detail_scroll = 0;
     }
-    fn size_ae_workspace(&self) {
+    fn grow_editor_window(&self, minimum: (i32, i32)) -> Option<RECT> {
         unsafe {
             if IsZoomed(self.main) != 0 {
-                return;
+                return None;
             }
             let mut current: RECT = zeroed();
             if GetWindowRect(self.main, &mut current) == 0 {
-                return;
+                return None;
             }
             let monitor = windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(
                 self.main,
@@ -454,28 +523,25 @@ impl App {
                 ..zeroed()
             };
             if GetMonitorInfoW(monitor, &mut info) == 0 {
-                return;
+                return None;
             }
             let dpi = GetDpiForWindow(self.main).max(96) as i32;
-            let work = info.rcWork;
-            let old_w = current.right - current.left;
-            let old_h = current.bottom - current.top;
-            let width = old_w.max(1110 * dpi / 96).min(work.right - work.left);
-            let height = old_h.max(720 * dpi / 96).min(work.bottom - work.top);
-            if (width, height) == (old_w, old_h) {
-                return;
-            }
-            let x = (current.left - (width - old_w) / 2).clamp(work.left, work.right - width);
-            let y = (current.top - (height - old_h) / 2).clamp(work.top, work.bottom - height);
+            let expanded = editor_window_bounds(current, info.rcWork, minimum, dpi)?;
+            self.set_main_bounds(expanded).then_some(current)
+        }
+    }
+
+    fn set_main_bounds(&self, bounds: RECT) -> bool {
+        unsafe {
             SetWindowPos(
                 self.main,
                 null_mut(),
-                x,
-                y,
-                width,
-                height,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            ) != 0
         }
     }
 
@@ -638,11 +704,15 @@ impl App {
     }
     fn sync_motion_timer(&self) {
         unsafe {
+            let eco = self.settings.option("eco", 2, 0) == 1;
+            let tray_needs_frames = IsWindowVisible(self.tray) != 0
+                && (!self.mixer.open
+                    || (!eco && (self.mixer.motion.is_some() || self.click_motion_active(1))));
             let rate = if (IsWindowVisible(self.main) != 0 && IsIconic(self.main) == 0)
-                || IsWindowVisible(self.tray) != 0
+                || tray_needs_frames
                 || IsWindowVisible(self.prefs) != 0
             {
-                if self.settings.option("eco", 2, 0) == 1 {
+                if eco {
                     55
                 } else {
                     16
@@ -742,6 +812,19 @@ impl App {
         unsafe {
             let eco = self.settings.option("eco", 2, 0) == 1;
             let now = Instant::now();
+            let mixer_changed = self.mixer.motion.is_some();
+            if self
+                .mixer
+                .motion
+                .as_ref()
+                .is_some_and(|motion| eco || !motion.active(now))
+            {
+                self.mixer.motion = None;
+            }
+            let mixer_click_changed = self.mixer.open && self.click_motion[1].is_some();
+            if mixer_click_changed && !self.click_motion_active(1) {
+                self.click_motion[1] = None;
+            }
             self.poll_ae_workspace(now, eco);
             let prefs_changed = self.prefs_motion.is_some();
             if self
@@ -825,8 +908,14 @@ impl App {
                     InvalidateRect(self.main, null(), 0);
                 }
             }
-            if IsWindowVisible(self.tray) != 0 && !eco {
+            if IsWindowVisible(self.tray) != 0
+                && !eco
+                && (!self.mixer.open || mixer_changed || mixer_click_changed)
+            {
                 InvalidateRect(self.tray, null(), 0);
+            }
+            if self.mixer.open && (mixer_changed || mixer_click_changed) {
+                self.sync_motion_timer();
             }
             if IsWindowVisible(self.prefs) != 0
                 && (prefs_changed
@@ -842,14 +931,10 @@ impl App {
         if self.icon_hue == Some(look.hue) {
             return;
         }
-        if let Some(icon) =
-            Canvas::icon(look, |canvas| art::battery(canvas, rect(0, 0, 32, 32), 0.0))
-        {
+        let icon = unsafe { create_icon(look.hue) };
+        if !icon.is_null() {
             unsafe {
-                for kind in [ICON_SMALL, ICON_BIG] {
-                    SendMessageW(self.main, WM_SETICON, kind as usize, icon as isize);
-                    SendMessageW(self.prefs, WM_SETICON, kind as usize, icon as isize);
-                }
+                self.set_window_icon(icon);
                 let item = NOTIFYICONDATAW {
                     cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                     hWnd: self.main,
@@ -862,6 +947,14 @@ impl App {
                 DestroyIcon(std::mem::replace(&mut self.icon, icon));
             }
             self.icon_hue = Some(look.hue);
+        }
+    }
+
+    unsafe fn set_window_icon(&self, icon: HICON) {
+        for window in [self.main, self.prefs] {
+            for kind in [ICON_SMALL, ICON_BIG] {
+                SendMessageW(window, WM_SETICON, kind as usize, icon as isize);
+            }
         }
     }
     fn set_appearance(&mut self, key: &str, value: impl ToString) {
@@ -995,11 +1088,114 @@ impl App {
         }
         self.invalidate();
     }
+    fn request_mix(&mut self, action: audio::MixAction) {
+        let write = !matches!(action, audio::MixAction::Read);
+        if self.mixer.open
+            && !self.mixer.writing
+            && (write || !self.mixer.reading)
+            && self.sender.send(Work::Mix(action)).is_ok()
+        {
+            if write {
+                self.mixer.writing = true;
+            } else {
+                self.mixer.reading = true;
+            }
+        }
+    }
+
+    fn close_mixer(&mut self) {
+        if self.mixer.open {
+            self.mixer.open = false;
+            self.mixer.picker = None;
+            self.mixer.feedback = None;
+            self.mixer.motion = None;
+            self.mixer.data = None;
+            self.mixer.error = None;
+            self.views[1].scroll = 0;
+            self.views[1].focus = None;
+            unsafe { KillTimer(self.main, MIXER_REFRESH) };
+        }
+    }
+
+    fn mixer_action(&mut self, command: mixer::Command) {
+        match command {
+            mixer::Command::Open => {
+                self.mixer.backdrop_time = self.elapsed();
+                self.mixer.open = true;
+                self.mixer.list_scroll = 0;
+                self.views[1].scroll = 0;
+                self.resize_tray(false);
+                self.request_mix(audio::MixAction::Read);
+                unsafe { SetTimer(self.main, MIXER_REFRESH, 1800, None) };
+            }
+            mixer::Command::Back => {
+                if self.mixer.picker.take().is_some() {
+                    self.views[1].scroll = self.mixer.list_scroll;
+                    self.move_mixer_list(-7.0);
+                } else {
+                    self.close_mixer();
+                    self.tray_reveal_selection = true;
+                    self.resize_tray(false);
+                }
+            }
+            mixer::Command::Pick(key, capture) => {
+                if self.mixer.picker.is_none() {
+                    self.mixer.list_scroll = self.views[1].scroll;
+                }
+                self.mixer.picker = Some((key, capture));
+                self.views[1].scroll = 0;
+                self.move_mixer_list(7.0);
+            }
+            mixer::Command::Change(action) => {
+                self.mixer.feedback = None;
+                self.request_mix(action);
+            }
+        }
+        self.views[1].focus = None;
+        self.sync_motion_timer();
+    }
+
+    fn move_mixer_list(&mut self, from: f64) {
+        self.mixer.motion =
+            (self.elapsed() > 0.0).then(|| Transition::new(from, 0.0, Instant::now(), 160));
+        self.sync_motion_timer();
+    }
+
     fn replies(&mut self) {
         let mut full_update = false;
         while let Ok(reply) = self.results.try_recv() {
-            full_update |= !matches!(&reply, Reply::AeTravel(..));
+            full_update |= !matches!(&reply, Reply::AeTravel(..) | Reply::Mix(..));
             match reply {
+                Reply::Mix(write, result) => {
+                    if write {
+                        self.mixer.writing = false;
+                    } else {
+                        self.mixer.reading = false;
+                        if self.mixer.writing {
+                            continue;
+                        }
+                    }
+                    if !self.mixer.open {
+                        continue;
+                    }
+                    match result {
+                        Ok(mut data) => {
+                            if self.mixer.data.is_none() {
+                                self.move_mixer_list(7.0);
+                            }
+                            if let Some(text) = data.feedback.take() {
+                                self.mixer.feedback = Some((text, Instant::now()));
+                            }
+                            self.mixer.data = Some(data);
+                            self.mixer.error = None;
+                        }
+                        Err(error) => {
+                            self.mixer.data = None;
+                            self.mixer.error = Some(format!("无法读取应用音频 · {error}"));
+                        }
+                    }
+                    unsafe { InvalidateRect(self.tray, null(), 0) };
+                }
                 Reply::Inventory(devices) => {
                     let now = Instant::now();
                     for next in &devices {
@@ -1241,6 +1437,9 @@ impl App {
                     self.remember_settings_position();
                     self.hide_settings();
                 }
+                if view == 1 {
+                    self.close_mixer();
+                }
                 ShowWindow([self.main, self.tray][view], SW_HIDE);
                 self.sync_motion_timer();
             },
@@ -1332,6 +1531,7 @@ impl App {
                 });
             }
             Action::Change(id, change) => self.request(id, change),
+            Action::Mixer(command) => self.mixer_action(command),
             Action::Range(..) => {}
             Action::EditDpi(id, stage) => {
                 if let Some(Ok(Detail::Dpi(dpi))) = self.details.get(&id) {
@@ -1451,7 +1651,7 @@ impl App {
                 }
                 let now = Instant::now();
                 let from = self.tab_position(now);
-                self.exit_mapping_focus();
+                self.exit_editor_focus();
                 self.detail_tab_motion =
                     (self.elapsed() > 0.0).then(|| Transition::new(from, tab as f64, now, 210));
                 self.detail_tab = tab;
@@ -1484,7 +1684,7 @@ impl App {
                 {
                     if !self.ae_workspace_sized {
                         self.ae_workspace_sized = true;
-                        self.size_ae_workspace();
+                        self.grow_editor_window((950, 640));
                     }
                     if self.views[0].selected.as_deref() != Some(self.ae_performance.id.as_str()) {
                         self.act(view, Action::AePerformance(ae_performance::Command::Reload));
@@ -1666,6 +1866,13 @@ impl App {
                 };
                 PostMessageW(self.main, WM_SYSCOMMAND, command as usize, 0);
             },
+            Action::ExpandEditor => {
+                if self.editor_restore.is_some() {
+                    self.exit_editor_focus();
+                } else {
+                    self.editor_restore = self.grow_editor_window((1160, 760));
+                }
+            }
             Action::ManageCard(id) => {
                 if let Some(device) = self.device(&id).cloned() {
                     if let Err(error) = self
@@ -1752,6 +1959,8 @@ impl App {
             let rows = devices.len().max(1) as i32;
             let height = if self.tray_menu {
                 TRAY_MENU_HEIGHT * dpi / 96
+            } else if self.mixer.open {
+                486.min(ceiling) * dpi / 96
             } else {
                 (112 + rows * 62 + expansion).min(ceiling) * dpi / 96
             };
@@ -1792,6 +2001,7 @@ impl App {
         }
     }
     fn show_tray(&mut self, menu: bool) {
+        self.close_mixer();
         unsafe {
             let visible = IsWindowVisible(self.tray) != 0;
             if visible && self.tray_menu == menu {
@@ -2012,10 +2222,11 @@ impl App {
         hits.push((area, Action::Range(device.id.clone(), control)));
     }
 
-    fn exit_mapping_focus(&mut self) {
-        if self.binding.unfocus() && unsafe { IsZoomed(self.main) } != 0 {
-            unsafe {
-                PostMessageW(self.main, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+    fn exit_editor_focus(&mut self) {
+        self.binding.unfocus();
+        if let Some(bounds) = self.editor_restore.take() {
+            if unsafe { IsZoomed(self.main) == 0 && IsIconic(self.main) == 0 } {
+                self.set_main_bounds(bounds);
             }
         }
     }
@@ -2030,15 +2241,10 @@ impl App {
         match command {
             C::Focus => {
                 if self.binding.focused() {
-                    self.exit_mapping_focus();
+                    self.exit_editor_focus();
                 } else {
-                    let maximize = unsafe { IsZoomed(self.main) } == 0;
-                    self.binding.focus(maximize);
-                    if maximize {
-                        unsafe {
-                            PostMessageW(self.main, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
-                        }
-                    }
+                    self.editor_restore = self.grow_editor_window((1160, 760));
+                    self.binding.focus();
                 }
             }
             C::Apply => {
@@ -2377,6 +2583,8 @@ impl App {
                         dashboard::battery_history(
                             c,
                             rect(content.x, end + 105, content.w, chart),
+                            viewport,
+                            shift,
                             &device.recent_battery,
                         );
                         end += 105 + chart;
@@ -2545,7 +2753,11 @@ impl App {
                 all,
                 self.settings.option("material", 3, 2),
                 self.settings.option("backdrop", 7, 0),
-                time,
+                if self.mixer.open {
+                    self.mixer.backdrop_time
+                } else {
+                    time
+                },
                 self.pointer[1].filter(|_| time > 0.0 && self.settings.option("glass", 2, 1) == 1),
             )
         });
@@ -2597,6 +2809,9 @@ impl App {
                 hits.push((row, action));
             }
             return 0;
+        }
+        if self.mixer.open {
+            return mixer::draw(self, c, hits);
         }
         art::battery(c, rect(21, 19, 30, 30), time);
         c.text(rect(59, 16, 96, 36), "设备电量", 3, p.ink, false);
@@ -3036,9 +3251,17 @@ impl App {
                     c,
                     hits,
                     rect(x + w - 105, mic_y, 103, 30),
-                    "声音设置 ↗",
+                    if tray {
+                        "应用混音 ›"
+                    } else {
+                        "声音设置 ↗"
+                    },
                     0,
-                    Action::WebDriver("ms-settings:sound"),
+                    if tray {
+                        Action::Mixer(mixer::Command::Open)
+                    } else {
+                        Action::WebDriver("ms-settings:sound")
+                    },
                 );
                 mic_y + if tray { 34 } else { 39 }
             }
@@ -4229,6 +4452,8 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_SHOWWINDOW if wparam == 0 => paint::release_surface(hwnd),
+        WM_SIZE if wparam == SIZE_MINIMIZED as usize => paint::release_surface(hwnd),
         WM_NCCALCSIZE | WM_NCPAINT if IsIconic(hwnd) == 0 => return 0,
         WM_PAINT if IsIconic(hwnd) != 0 => {
             ValidateRect(hwnd, null());
@@ -4377,6 +4602,11 @@ unsafe extern "system" fn window_proc(
                         app.remember_settings_position();
                     }
                     3 => app.animate(),
+                    MIXER_REFRESH if view == 0 => {
+                        if app.mixer.open && app.drag.is_none() {
+                            app.request_mix(audio::MixAction::Read);
+                        }
+                    }
                     25 if view == 0 => {
                         KillTimer(hwnd, 25);
                         if app.control_reply.as_ref().is_some_and(|(_, _, ok)| *ok) {
@@ -4414,7 +4644,8 @@ unsafe extern "system" fn window_proc(
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
-            WM_ACTIVATE if view == 1 && wparam as u16 == 0 => {
+            WM_ACTIVATE if view == 1 && wparam as u16 == 0 && !app.tray_test_window => {
+                app.close_mixer();
                 ShowWindow(hwnd, SW_HIDE);
                 app.sync_motion_timer();
                 0
@@ -4504,6 +4735,9 @@ unsafe extern "system" fn window_proc(
                     VK_ESCAPE if view == 0 && app.page != MainPage::Home => {
                         app.act(view, Action::Page(MainPage::Home))
                     }
+                    VK_ESCAPE if view == 1 && app.mixer.open => {
+                        app.act(view, Action::Mixer(mixer::Command::Back))
+                    }
                     VK_ESCAPE => app.act(view, Action::Collapse),
                     VK_TAB | VK_DOWN if !window.hits.is_empty() => {
                         window.focus =
@@ -4586,7 +4820,14 @@ unsafe extern "system" fn window_proc(
                 let (x, y) = position(hwnd, lparam);
                 app.pressed[view] = Some((x, y));
                 InvalidateRect(hwnd, null(), 0);
-                if view == 1 && !app.tray_menu && (8..56).contains(&y) {
+                if view == 1
+                    && !app.tray_menu
+                    && (8..56).contains(&y)
+                    && !app.views[1]
+                        .hits
+                        .iter()
+                        .any(|(area, _)| area.contains(x, y))
+                {
                     let mut bounds: RECT = zeroed();
                     GetClientRect(hwnd, &mut bounds);
                     let width = bounds.right * 96 / GetDpiForWindow(hwnd).max(96) as i32;
@@ -4784,6 +5025,15 @@ unsafe extern "system" fn window_proc(
                     ReleaseCapture();
                     let change = match drag.control {
                         RangeControl::Volume => Change::Volume(drag.value),
+                        RangeControl::MixVolume => {
+                            app.act(
+                                view,
+                                Action::Mixer(mixer::Command::Change(audio::MixAction::Volume(
+                                    drag.id, drag.value,
+                                ))),
+                            );
+                            return 0;
+                        }
                         RangeControl::Brightness(area) => {
                             Change::Light(area, LightChange::Brightness(drag.value))
                         }
@@ -4834,29 +5084,31 @@ unsafe extern "system" fn window_proc(
     })
 }
 
-unsafe fn create_icon() -> HICON {
-    let data = include_bytes!("../../LinkScope.ico");
-    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
-    for entry in data[6..6 + count * 16].chunks_exact(16) {
-        if entry[0] != 32 {
+unsafe fn create_icon(hue: Color) -> HICON {
+    // The 32 px frame from LinkScope.ico is stored as a DIB for the background tray process.
+    let mut dib = *include_bytes!("ui/tray-icon.dib");
+    let stock = [155i16, 178, 77];
+    let accent = [(hue >> 16) as u8, (hue >> 8) as u8, hue as u8];
+    for pixel in dib[40..40 + 32 * 32 * 4].chunks_exact_mut(4) {
+        let [blue, green, red, alpha] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+        if alpha == 0 || green <= blue || blue < red.saturating_add(9) {
             continue;
         }
-        let length = u32::from_le_bytes(entry[8..12].try_into().unwrap());
-        let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
-        let icon = CreateIconFromResourceEx(
-            data.as_ptr().add(offset),
-            length,
-            1,
-            0x00030000,
-            32,
-            32,
-            LR_DEFAULTCOLOR,
-        );
-        if !icon.is_null() {
-            return icon;
+        let saturation = i16::from(green - red).min(101);
+        for ((channel, original), chosen) in pixel.iter_mut().zip(stock).zip(accent) {
+            let offset = (i16::from(chosen) - original) * saturation / 101;
+            *channel = (i16::from(*channel) + offset).clamp(0, 255) as u8;
         }
     }
-    CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION))
+    CreateIconFromResourceEx(
+        dib.as_ptr(),
+        dib.len() as u32,
+        1,
+        0x00030000,
+        32,
+        32,
+        LR_DEFAULTCOLOR,
+    )
 }
 
 pub fn run() {
@@ -4926,6 +5178,7 @@ pub fn run() {
     }
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let show_tray = args.iter().any(|a| a == "--show-tray");
         let frame_probe = args
             .windows(2)
             .find(|p| p[0] == "--frame-probe")
@@ -4956,7 +5209,7 @@ pub fn run() {
                         if pid != 0 {
                             AllowSetForegroundWindow(pid);
                         }
-                        let event = if args.iter().any(|a| a == "--show-tray") {
+                        let event = if show_tray {
                             OPEN_TRAY_EVENT
                         } else {
                             OPEN_EVENT
@@ -4971,7 +5224,12 @@ pub fn run() {
             return;
         }
         let instance = GetModuleHandleW(null());
-        let icon = create_icon();
+        let preferences = Settings::load();
+        let hue = dashboard::palette(&preferences).hue;
+        let mut icon = create_icon(hue);
+        if icon.is_null() {
+            icon = CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION));
+        }
         let wc = WNDCLASSW {
             hInstance: instance,
             lpszClassName: class.as_ptr(),
@@ -5010,7 +5268,12 @@ pub fn run() {
         );
         let tray = make(
             TRAY_TITLE,
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+            (if show_tray {
+                WS_EX_APPWINDOW
+            } else {
+                WS_EX_TOOLWINDOW
+            }) | WS_EX_TOPMOST
+                | WS_EX_LAYERED,
             WS_POPUP,
             400,
             400,
@@ -5067,6 +5330,10 @@ pub fn run() {
             let mut history = settings::History::load();
             while let Ok(job) = jobs.recv() {
                 let reply = match job {
+                    Work::Mix(action) => Reply::Mix(
+                        !matches!(action, audio::MixAction::Read),
+                        audio::mix(action).map_err(|error| error.to_string()),
+                    ),
                     Work::Scan => {
                         let mut devices = devices::scan(&history.levels());
                         history.record(&devices);
@@ -5086,7 +5353,6 @@ pub fn run() {
                 PostMessageW(event_target as HWND, WORK_EVENT, 0, 0);
             }
         });
-        let preferences = Settings::load();
         SetTimer(main, 1, preferences.seconds * 1000, None);
         let mut notify = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -5106,7 +5372,7 @@ pub fn run() {
                 tray,
                 prefs,
                 icon,
-                icon_hue: None,
+                icon_hue: Some(hue),
                 frame_timer: Cell::new(0),
                 motion_timer,
                 next_frame: Cell::new(None),
@@ -5121,6 +5387,8 @@ pub fn run() {
                 scanning: false,
                 tray_reveal_selection: false,
                 tray_menu: false,
+                tray_test_window: show_tray,
+                mixer: mixer::Panel::default(),
                 sender,
                 results,
                 updates,
@@ -5143,6 +5411,7 @@ pub fn run() {
                 ae_slider: None,
                 ae_sample_pending: false,
                 ae_workspace_sized: false,
+                editor_restore: None,
                 rog_lighting: None,
                 binding: mapping::Editor::default(),
                 main_detail_scroll: 0,
@@ -5179,20 +5448,13 @@ pub fn run() {
         APP.with(|slot| {
             let mut state = slot.borrow_mut();
             let state = state.as_mut().unwrap();
-            state.sync_icon();
+            state.set_window_icon(state.icon);
             state.refresh();
         });
         if let Some(path) = frame_probe {
-            paint::probe_frames(
-                if args.iter().any(|a| a == "--show-tray") {
-                    tray
-                } else {
-                    main
-                },
-                path,
-            );
+            paint::probe_frames(if show_tray { tray } else { main }, path);
         }
-        if args.iter().any(|a| a == "--show-tray") {
+        if show_tray {
             APP.with(|slot| slot.borrow_mut().as_mut().unwrap().show_tray(false));
         } else if !args.iter().any(|a| a == "--startup") {
             ShowWindow(main, SW_SHOW);

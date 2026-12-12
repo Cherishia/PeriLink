@@ -1,4 +1,7 @@
 use std::ptr::null;
+
+mod mixer;
+pub use mixer::{mix, Mix, MixAction};
 use windows::{
     core::{Result, BSTR, HSTRING},
     Win32::{
@@ -52,11 +55,17 @@ fn enumerator() -> Result<IMMDeviceEnumerator> {
 }
 
 fn device_id(device: &IMMDevice) -> Result<String> {
+    com_string(unsafe { device.GetId()? })
+}
+
+fn com_string(value: windows::core::PWSTR) -> Result<String> {
+    if value.is_null() {
+        return Ok(String::new());
+    }
     unsafe {
-        let id = device.GetId()?;
-        let value = id.to_string();
-        CoTaskMemFree(Some(id.0.cast()));
-        value.map_err(Into::into)
+        let text = value.to_string();
+        CoTaskMemFree(Some(value.0.cast()));
+        text.map_err(Into::into)
     }
 }
 
